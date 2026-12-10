@@ -1,0 +1,2207 @@
+---
+title: "Influenza reporting toolkit"
+subtitle: "Where flu is spreading, who is getting sick, and who is vaccinated"
+format:
+  html:
+    output-file: index.html
+    embed-resources: true
+    page-layout: full
+    toc: false
+    grid:
+      body-width: 1500px
+params:
+  # Two-digit state FIPS code ("00" = United States). Render a state page with
+  #   quarto render flu_toolkit.qmd -P location:06
+  # Sources without data for that location are dropped from the Overview.
+  location: "00"
+  # Path to the PopHIVE Ingest repo; blank = PHIVE_INGEST env var, else ../../Ingest.
+  # See the top of _flu_dashboard_utils.R.
+  ingest: ""
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+```{r setup}
+#| include: false
+source("_flu_dashboard_utils.R")
+```
+
+```{=html}
+<script>
+window.__phErrors = [];
+window.addEventListener('error', function (e) {
+  window.__phErrors.push((e.message || 'Unknown error') + ' (' + (e.filename || '').split('/').pop() + ':' + e.lineno + ':' + e.colno + ')');
+  var b = document.getElementById('__ph-error-banner');
+  if (!b) {
+    b = document.createElement('div');
+    b.id = '__ph-error-banner';
+    b.style.cssText = 'position:fixed;bottom:0;left:0;right:0;background:#d03b3b;color:#fff;font-family:monospace;font-size:11px;padding:8px 12px;z-index:99999;max-height:220px;overflow:auto;white-space:pre-wrap;';
+    document.body.appendChild(b);
+  }
+  b.textContent = window.__phErrors.length + ' chart script error(s) on this page:\n' + window.__phErrors.join('\n');
+});
+
+// All charts on every tab render on page load (Bootstrap tabs are just
+// display:none, not lazy), so any chart on a tab other than the initially
+// active one gets measured at zero/stale width by Plotly. Resize every
+// Plotly graph in a tab pane the moment Bootstrap reveals it.
+document.addEventListener('shown.bs.tab', function (e) {
+  var targetSel = e.target.getAttribute('data-bs-target') || e.target.getAttribute('href');
+  var pane = targetSel ? document.querySelector(targetSel) : null;
+  if (!pane || !window.Plotly) return;
+  pane.querySelectorAll('.js-plotly-plot').forEach(function (gd) { Plotly.Plots.resize(gd); });
+});
+</script>
+```
+
+```{r inject-plotly}
+#| include: false
+# Referenced below via <script src>, not injected as R text output --
+# routing a multi-MB minified bundle through cat()/knitr's text pipeline on
+# Windows corrupts it (likely CRLF translation on an embedded literal
+# newline inside the bundle). A <script src> tag lets Quarto's own
+# embed-resources machinery inline the file byte-safely instead.
+#
+# plotly-geo (cartesian + choropleth/geo traces only, no 3D/gl/mapbox) is
+# ~1.2MB vs. ~4.5MB for the full bundle -- this dashboard never uses 3D,
+# WebGL, or mapbox traces, so the full bundle was pure dead weight.
+invisible(file.exists("plotly-geo.min.js"))
+```
+
+```{r inject-geojson}
+#| include: false
+# Same rationale as above: write a byte-exact .js companion file and load
+# it via <script src> rather than cat()-ing the text into the page.
+#
+# The file is slimmed on the way through: only the feature `id` is used
+# (featureidkey = "id"), so the per-county properties block is dropped,
+# whitespace is removed, and coordinates are cut to 3 decimals (~100 m,
+# invisible at national-map scale).
+geo_con <- gzfile(bundle_file("us_counties_fips.geojson.gz"), "rb")
+geo_raw <- readBin(geo_con, "raw", n = 50 * 1024 * 1024)
+close(geo_con)
+geo_txt <- rawToChar(geo_raw)
+geo_txt <- gsub('"properties": \\{[^}]*\\}, ', "", geo_txt)
+geo_txt <- gsub('(-?[0-9]+\\.[0-9]{3})[0-9]+', "\\1", geo_txt)
+geo_txt <- gsub('(?<=[,:]) ', "", geo_txt, perl = TRUE)
+# (The bundle's boundary file already includes Connecticut's planning regions and the current Alaska / Oglala Lakota areas; see bundle_flu/update_county_geojson.R.)
+out_con <- file("counties_geojson.js", "wb")
+writeBin(charToRaw("window.PH_COUNTIES_GEOJSON = "), out_con)
+writeBin(charToRaw(geo_txt), out_con)
+writeBin(charToRaw(";\n"), out_con)
+close(out_con)
+```
+
+```{r inject-geo-canon}
+#| results: asis
+# Emitted ONCE for the whole page. Every choropleth measure and every
+# scatter-tool measure aligns its values to these two id/label arrays
+# instead of carrying its own -- see the comment on geo_state_canon /
+# geo_county_canon in _flu_dashboard_utils.R.
+emit_json("PH_GEO_STATE", list(locs = I(geo_state_canon$loc), labels = I(geo_state_canon$loc_label)))
+emit_json("PH_GEO_COUNTY", list(locs = I(geo_county_canon$loc), labels = I(geo_county_canon$loc_label)))
+```
+
+```{=html}
+<script src="plotly-geo.min.js"></script>
+<script src="counties_geojson.js"></script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Rubik:wght@400;500;600&family=Source+Serif+4:wght@600;700&display=swap" rel="stylesheet">
+
+<style>
+:root {
+  --navy: #00356b;
+  --navy-light: #bedeff;
+  --accent: #4e98e4;
+  --gray: #767676;
+  --ink: #26323d;
+  --s1: #0072B2; --s2: #E69F00; --s3: #009E73; --s4: #CC79A7;
+  --s5: #56B4E9; --s6: #D55E00; --s7: #882255; --s8: #000000;
+}
+body { font-family: 'Rubik', sans-serif; color: var(--ink); background-color: #ffffff; padding-top: 2.75rem; }
+h1, h2, h3, h4, .title, .subtitle { font-family: 'Source Serif 4', serif; color: var(--navy); font-weight: 600; }
+h2 { border-bottom: 2px solid var(--navy-light); padding-bottom: .3rem; margin-top: 1.5rem; }
+h3 { margin-top: 2rem; }
+a { color: var(--navy); }
+a:hover { color: var(--accent); }
+.quarto-title-block .quarto-title-banner, .quarto-title-banner { background-color: var(--navy); }
+.quarto-title-banner .title, .quarto-title-banner .subtitle, .quarto-title-banner .quarto-title-meta { color: #ffffff !important; }
+::selection { background: var(--navy-light); }
+.source-note { font-size: .85rem; color: var(--gray); margin-top: -.5rem; margin-bottom: 1.25rem; }
+.intro { max-width: 52rem; font-size: 1.05rem; line-height: 1.6; margin: 1rem 0 1.25rem; }
+.howto { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1rem; max-width: 60rem; margin: 0 0 1.25rem; }
+@media (max-width: 800px) { .howto { grid-template-columns: 1fr; } }
+.howto div { background: #f7f9fc; border-top: 3px solid var(--navy); border-radius: 6px; padding: .75rem 1rem; font-size: .92rem; line-height: 1.45; }
+.howto b { display: block; font-family: 'Source Serif 4', serif; color: var(--navy); font-size: 1rem; margin-bottom: .2rem; }
+.glossary { max-width: 52rem; margin: 0 0 1.5rem; font-size: .92rem; }
+.howto-sub { font-size: 1.1rem; margin: 1.25rem 0 .25rem; }
+.glossary.controls { max-width: 52rem; }
+.glossary summary { cursor: pointer; color: var(--navy); font-weight: 500; }
+.glossary dl { margin: .75rem 0 0; }
+.glossary dt { font-weight: 600; color: var(--navy); margin-top: .6rem; }
+.glossary dd { margin: 0; color: #444; }
+.panel-tabset > .nav-tabs .nav-link { font-size: 1.05rem; padding: .7rem 1.1rem; }
+
+.pophive-nav {
+  position: fixed; top: 0; left: 0; right: 0; z-index: 1000;
+  background: var(--navy); padding: .7rem 1.5rem; display: flex; align-items: center;
+  justify-content: space-between; font-family: 'Rubik', sans-serif;
+}
+.pophive-nav a { color: #ffffff !important; text-decoration: none; font-size: .95rem; font-weight: 500; }
+.pophive-nav a:hover { color: var(--navy-light) !important; }
+.pophive-brand { font-family: 'Source Serif 4', serif !important; font-weight: 600 !important; font-size: 1.15rem !important; letter-spacing: .02em; }
+.pophive-nav-links { display: flex; gap: 1.75rem; }
+
+.pophive-footer {
+  width: 100vw; position: relative; left: 50%; right: 50%; margin-left: -50vw; margin-right: -50vw;
+  margin-top: 3rem; padding: 1.75rem 1.5rem; text-align: center; background: var(--navy); color: #dbe7f5;
+  font-family: 'Rubik', sans-serif; font-size: .85rem; line-height: 1.6;
+}
+.pophive-footer strong { font-family: 'Source Serif 4', serif; color: #ffffff; font-size: 1rem; }
+.pophive-footer a { color: var(--navy-light) !important; }
+.pophive-footer a:hover { color: #ffffff !important; }
+.pophive-footer .disclaimer { color: #a9bdd4; font-size: .8rem; margin-top: .4rem; }
+
+.chart-info { margin: .5rem 0 2rem 0; }
+.chart-info summary {
+  display: inline-block; cursor: pointer; list-style: none; font-family: 'Rubik', sans-serif;
+  font-size: .85rem; font-weight: 500; color: var(--navy); background: #ffffff; border: 1px solid var(--navy);
+  border-radius: 999px; padding: .35rem .9rem; user-select: none;
+}
+.chart-info summary::-webkit-details-marker { display: none; }
+.chart-info summary::before { content: "\24D8 "; }
+.chart-info summary:hover { background: #eaf2fc; }
+.chart-info[open] summary { background: var(--navy); color: #ffffff; }
+.chart-info + .chart-info { margin-top: -1.25rem; }
+.chart-info p, .chart-info ul {
+  margin: .75rem 0 0 0; font-size: .85rem; color: #444; max-width: 46rem;
+  background: #f7f9fc; border-left: 3px solid var(--navy-light); padding: .6rem .9rem;
+}
+
+.data-note {
+  font-size: .85rem; color: #7a4a00; background: #fff7e8; border: 1px solid #f0d69a;
+  border-radius: 6px; padding: .6rem .9rem; max-width: 46rem; margin: .5rem 0 1.25rem;
+}
+
+/* Quarto panel-tabset restyled as top navigation tabs */
+.panel-tabset > .nav-tabs { border-bottom: 2px solid var(--navy-light); margin-bottom: 1.25rem; flex-wrap: wrap; }
+.panel-tabset > .nav-tabs .nav-link {
+  font-family: 'Rubik', sans-serif; color: var(--navy); font-weight: 500; border: none;
+  border-bottom: 3px solid transparent; background: transparent;
+}
+.panel-tabset > .nav-tabs .nav-link.active { color: var(--navy); border-bottom-color: var(--navy); font-weight: 600; }
+.panel-tabset > .nav-tabs .nav-link:hover { border-bottom-color: var(--navy-light); }
+
+.ph-card { margin: 1.75rem 0 2.5rem; }
+.ph-controls { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem 1.5rem; margin: .5rem 0 .75rem; font-family: 'Rubik', sans-serif; }
+.ph-control { font-size: .85rem; color: var(--navy); font-weight: 500; }
+.ph-control select, .ph-control input[type=text] {
+  font-family: 'Rubik', sans-serif; font-size: .85rem; color: var(--ink); border: 1px solid var(--navy-light);
+  border-radius: 6px; padding: .3rem .5rem; margin-left: .35rem;
+}
+.ph-toggle { display: inline-flex; flex-wrap: wrap; border: 1px solid var(--navy); border-radius: 999px; overflow: hidden; }
+.ph-toggle button { border: 0; background: #ffffff; color: var(--navy); font-family: 'Rubik', sans-serif; font-size: .8rem; font-weight: 500; padding: .35rem .85rem; cursor: pointer; }
+.ph-toggle button.active { background: var(--navy); color: #ffffff; }
+.ph-legend-toggle { display: flex; flex-wrap: wrap; gap: .35rem .6rem; margin: .5rem 0; font-family: 'Rubik', sans-serif; font-size: .8rem; }
+.ph-legend-item { display: inline-flex; align-items: center; gap: .35rem; cursor: pointer; padding: .15rem .55rem; border-radius: 5px; user-select: none; background: #f7f9fc; }
+.ph-legend-item .swatch { width: 1.4rem; height: 0; border-top-width: 3px; border-top-style: solid; }
+.ph-legend-item.off { opacity: .35; }
+.ph-legend-item .glyph { font-size: .72rem; line-height: 1; margin-left: -.2rem; }
+.ph-slider-row { display: flex; align-items: center; gap: .75rem; margin: .5rem 0 0; font-family: 'Rubik', sans-serif; font-size: .82rem; color: var(--navy); }
+.ph-slider-row input[type=range] { flex: 1; accent-color: var(--navy); max-width: 26rem; }
+.ph-period-label { min-width: 6.5rem; font-weight: 500; }
+.ph-chart-title { font-family: 'Source Serif 4', serif; color: var(--navy); font-weight: 600; font-size: 1.1rem; margin: .5rem 0 0; }
+.ph-chart-sub { color: var(--gray); font-size: .82rem; margin: .15rem 0 .5rem; }
+.ph-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: .5rem 2rem; }
+@media (max-width: 900px) { .ph-grid-2 { grid-template-columns: 1fr; } }
+.ph-stat-line { font-family: 'Rubik', sans-serif; font-size: .95rem; color: var(--navy); margin: .5rem 0; font-weight: 500; }
+.ph-stat-line .stat-num { font-family: 'Source Serif 4', serif; font-weight: 700; }
+.ph-bars { display: flex; flex-direction: column; gap: .55rem; margin-top: .5rem; }
+.ph-bar-row { display: grid; grid-template-columns: minmax(8rem, 13rem) 1fr 4rem; align-items: center; gap: .6rem; }
+.ph-bar-label { font-family: 'Rubik', sans-serif; font-size: .82rem; color: var(--ink); text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ph-bar-track { background: #eef2f8; border-radius: 3px; height: 1.05rem; overflow: hidden; }
+.ph-bar-fill { display: block; height: 100%; background: var(--s1); border-radius: 3px; }
+.ph-bar-row:hover .ph-bar-fill { background: var(--accent); }
+.ph-bar-value { font-family: 'Rubik', sans-serif; font-size: .8rem; color: var(--navy); font-variant-numeric: tabular-nums; }
+.ph-tooltip {
+  display: none; position: absolute; z-index: 10000; background: var(--navy); color: #fff; font-family: 'Rubik', sans-serif;
+  font-size: .78rem; line-height: 1.4; padding: .5rem .7rem; border-radius: 6px; max-width: 18rem; pointer-events: none;
+  box-shadow: 0 2px 8px rgba(0,0,0,.25);
+}
+.ov-headline { font-size: 1.1rem; line-height: 1.55; max-width: 60rem; margin: .5rem 0 1.25rem; padding: .9rem 1.1rem; background: #f7f9fc; border-left: 4px solid var(--navy); border-radius: 0 6px 6px 0; }
+.ov-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(15.5rem, 1fr)); gap: 1rem; margin: .75rem 0 1.5rem; }
+.ov-card { border: 1px solid var(--navy-light); border-top: 3px solid var(--navy); border-radius: 6px; padding: .8rem 1rem .7rem; background: #fff; }
+.ov-list { margin: .75rem 0 1rem; border-top: 1px solid #e6ecf4; }
+.ov-row { display: grid; grid-template-columns: minmax(12rem, 1.6fr) minmax(8rem, 1fr) minmax(11rem, 1.2fr) 10rem minmax(9rem, 1fr); align-items: center; gap: .5rem 1.25rem; padding: .65rem .25rem; border-bottom: 1px solid #e6ecf4; }
+.ov-row .ov-spark { height: 2.2rem; }
+@media (max-width: 900px) { .ov-row { grid-template-columns: 1fr 1fr; } .ov-sparkwrap { grid-column: 1 / -1; } }
+.ov-headline, .ov-label, .ov-val, .ov-unit, .ov-meta, .ov-foot, .ov-table { font-family: 'Rubik', sans-serif; color: var(--ink); }
+.ov-label, .ov-val, .ov-unit, .ov-meta, .ov-foot, .ov-age, .ov-badge { font-size: .95rem; font-weight: 500; line-height: 1.35; }
+.ov-label, .ov-val { font-weight: 600; font-size: 1rem; }
+.ov-unit { font-weight: 500; }
+.ov-badge { font-weight: 600; }
+.ov-foot { font-size: .85rem; }
+.ov-meta { margin: .15rem 0 .3rem; }
+.ov-age { margin: 0; }
+.ov-badge { display: inline; margin-right: .3rem; }
+/* red / amber / blue rather than red / green, so the levels separate for readers with color vision deficiency */
+.ov-badge.high { color: #c03a00; }
+.ov-badge.mid { color: #8a6100; }
+.ov-badge.low { color: #005a8c; }
+.ov-links { display: flex; flex-wrap: wrap; gap: .5rem .75rem; margin: -.5rem 0 1.25rem; font-family: 'Rubik', sans-serif; font-size: .9rem; }
+.ov-links .ov-links-lead { color: var(--gray); align-self: center; }
+.ov-links a { border: 1px solid var(--navy); border-radius: 999px; padding: .25rem .8rem; text-decoration: none; font-weight: 500; }
+.ov-links a:hover { background: #eaf2fc; }
+.ov-spark { width: 100%; height: auto; display: block; margin: .2rem 0; }
+.ov-table { border-collapse: collapse; font-size: .85rem; max-width: 52rem; width: 100%; }
+.ov-table th, .ov-table td { text-align: left; padding: .35rem .6rem; border-bottom: 1px solid #e6ecf4; }
+.ov-table th { font-weight: 600; }
+.panel-tabset > .tab-content > .tab-pane:first-child h3, .panel-tabset > .tab-content > .tab-pane:first-child .source-note { font-family: 'Rubik', sans-serif; color: var(--ink); }
+#TOC a { white-space: normal; word-wrap: break-word; }
+
+/* Data sources tab */
+.ds-filter { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .5rem; margin: .5rem 0 1rem; font-family: 'Rubik', sans-serif; }
+.ds-filter-lead { font-size: .85rem; color: var(--gray); margin-right: .2rem; }
+.ds-filter button { border: 1px solid var(--navy); background: #fff; color: var(--navy); border-radius: 999px; padding: .3rem .8rem; font-size: .8rem; font-weight: 500; cursor: pointer; font-family: inherit; }
+.ds-filter button:hover { background: #eaf2fc; }
+.ds-filter button.active { background: var(--navy); color: #fff; }
+.ds-table-wrap { overflow-x: auto; margin: .5rem 0 .75rem; }
+.ds-table { border-collapse: collapse; width: 100%; font-family: 'Rubik', sans-serif; font-size: .85rem; line-height: 1.4; }
+.ds-table th { text-align: left; font-weight: 600; color: var(--navy); border-bottom: 2px solid var(--navy-light); padding: .45rem .6rem; vertical-align: bottom; white-space: nowrap; }
+.ds-table td { border-bottom: 1px solid #e6ecf4; padding: .5rem .6rem; vertical-align: top; }
+.ds-table tbody tr:hover { background: #f7f9fc; }
+.ds-table .c { text-align: center; }
+.ds-table td.ds-src { min-width: 13rem; }
+.ds-table td.ds-meas { min-width: 18rem; }
+.ds-yes { color: var(--navy); font-weight: 700; }
+.ds-no { color: #b5bec9; }
+.ds-group { margin: 1rem 0 1.5rem; }
+.ds-group { scroll-margin-top: 4.5rem; }
+.ds-group-title { font-family: 'Source Serif 4', serif; font-size: 1.2rem; font-weight: 600; color: var(--navy); margin: 1.75rem 0 .75rem; padding-bottom: .3rem; border-bottom: 1px solid var(--navy-light); }
+.ds-group-n { font-family: 'Rubik', sans-serif; font-size: .8rem; font-weight: 500; color: var(--gray); margin-left: .4rem; }
+.ds-table td.ds-cat-cell { font-weight: 600; min-width: 10rem; background: #f7f9fc; border-right: 1px solid #e6ecf4; }
+.ds-table td.ds-cat-cell a { text-decoration: none; color: var(--navy); }
+.ds-table td.ds-cat-cell a:hover { text-decoration: underline; }
+.ds-table tr.ds-cat-first td { border-top: 2px solid var(--navy-light); }
+.ds-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(24rem, 1fr)); gap: 1rem; }
+@media (max-width: 600px) { .ds-cards { grid-template-columns: 1fr; } }
+.ds-card { border: 1px solid var(--navy-light); border-top: 3px solid var(--navy); border-radius: 6px; padding: .9rem 1.1rem .8rem; background: #fff; font-family: 'Rubik', sans-serif; font-size: .88rem; line-height: 1.45; scroll-margin-top: 4.5rem; }
+.ds-card h5 { font-family: 'Source Serif 4', serif; color: var(--navy); font-weight: 600; font-size: 1.05rem; margin: 0 0 .4rem; }
+.ds-card p { margin: 0 0 .5rem; }
+.ds-what { font-size: .95rem; }
+.ds-who { color: #444; }
+.ds-facts { display: grid; grid-template-columns: 1fr 1fr; gap: .4rem 1rem; margin: .6rem 0; }
+.ds-facts-1 { grid-template-columns: 1fr; }
+.ds-facts .ds-fact:nth-child(5) { grid-column: 1 / -1; }  /* lag text is long: full width */
+.ds-fact dt { font-size: .72rem; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; color: var(--gray); }
+.ds-fact dd { margin: 0; color: var(--ink); }
+.ds-caveat { background: #fff7e8; border-left: 3px solid #e0a83a; padding: .5rem .75rem; border-radius: 0 4px 4px 0; margin: .5rem 0; color: #4a3300; }
+.ds-more summary { cursor: pointer; color: var(--navy); font-weight: 500; font-size: .85rem; margin-top: .4rem; }
+.ds-links { display: flex; flex-wrap: wrap; gap: .4rem .6rem; margin-top: .5rem !important; }
+.ds-links a { border: 1px solid var(--navy); border-radius: 999px; padding: .15rem .7rem; text-decoration: none; font-size: .8rem; font-weight: 500; }
+.ds-links a:hover { background: #eaf2fc; }
+.ds-card a { overflow-wrap: anywhere; }
+@keyframes dsflash { from { box-shadow: 0 0 0 4px var(--accent); } to { box-shadow: 0 0 0 0 transparent; } }
+.ds-flash { animation: dsflash 1.6s ease-out; }
+.ph-src-links { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem .5rem; margin: .4rem 0 .6rem; font-family: 'Rubik', sans-serif; font-size: .8rem; }
+.ph-src-lead { color: var(--gray); margin-right: .1rem; }
+.ph-src-links a { border: 1px solid var(--navy-light); border-radius: 999px; padding: .12rem .65rem; text-decoration: none; color: var(--navy); background: #f7f9fc; }
+.ph-src-links a:hover { border-color: var(--navy); background: #eaf2fc; }
+.ds-back { display: none; position: fixed; right: 1.25rem; bottom: 1.25rem; z-index: 1001; border: 0; border-radius: 999px;
+  background: var(--navy); color: #fff; font-family: 'Rubik', sans-serif; font-size: .85rem; font-weight: 500; padding: .55rem 1.1rem;
+  box-shadow: 0 2px 8px rgba(0,0,0,.25); cursor: pointer; }
+.ds-back:hover { background: var(--accent); }
+</style>
+
+<nav class="pophive-nav">
+  <a href="https://www.pophive.org/" class="pophive-brand">PopHIVE</a>
+  <div class="pophive-nav-links">
+    <a href="https://www.pophive.org/">Home</a>
+    <a href="https://www.pophive.org/about">About</a>
+  </div>
+</nav>
+```
+
+<h2 class="howto-title">How to use</h2>
+
+<p class="howto-text">Pick a topic from the tabs, then use each chart&rsquo;s dropdowns to choose a place, data source or measure. Hover over any point or state for exact numbers, and drag the slider on maps to change the week or season.</p>
+
+<p class="source-note">
+Data come from CDC surveillance systems (ILINet, NSSP, NWSS, NHSN, RESP-NET, NCHS, FluVaxView, NIS-Flu), CDC&rsquo;s forecasting group (Rt), state immunization registries, the Vaccine Safety Datalink, IQVIA, and Epic Cosmos. Each chart has &ldquo;About this chart&rdquo; and &ldquo;Caveats&rdquo; drawers beneath it; see the <a href="#" data-goto-tab="Data sources">Data sources</a> tab for full source details.
+</p>
+
+<details class="glossary">
+<summary>How to explore the data</summary>
+<dl>
+  <dt>Beeswarm</dt><dd>Shows every state as one dot on a single number line, one row per measure, with the median of all states marked, so you can see how spread out the states are and which stand out. Click a state to highlight it in every row; click an empty spot to clear.</dd>
+  <dt>State | County</dt><dd>Switches a map between states and counties (counties are available for emergency department visits only).</dd>
+  <dt>Slider</dt><dd>Moves a map to a different week, day or season.</dd>
+  <dt>Faceted</dt><dd>Gives each line its own small chart on a shared time axis, so you can compare when lines peak without them overlapping.</dd>
+  <dt>Season overlay</dt><dd>Draws one line per flu season (October to September) on top of each other, so you can see whether this season is earlier, later or bigger than past ones.</dd>
+  <dt>Legend</dt><dd>Click a name in the legend to hide or show that line.</dd>
+</dl>
+</details>
+
+<details class="glossary">
+<summary>Glossary</summary>
+<dl>
+  <dt>ED visit</dt><dd>A visit to a hospital emergency department. &ldquo;% of ED visits&rdquo; is the share of all ED visits where the diagnosis was flu.</dd>
+  <dt>Hospital admission</dt><dd>A patient admitted to the hospital for flu, as opposed to treated and sent home.</dd>
+  <dt>Per 100,000</dt><dd>A rate that adjusts for population size so a big state and a small state can be compared fairly.</dd>
+  <dt>Rt (reproduction number)</dt><dd>How many people each infected person passes flu to. Above 1 means flu is growing; below 1 means it is shrinking.</dd>
+  <dt>Scaled 0&ndash;100</dt><dd>Each source is rescaled so its own highest point is 100. This shows <em>when</em> flu peaks, not how much flu there is, so do not compare heights across sources.</dd>
+  <dt>Suppressed / imputed</dt><dd>Very small counts are hidden to protect privacy, and a placeholder value is used. Treat these points with caution.</dd>
+  <dt>Wastewater</dt><dd>Flu virus measured in sewage. It reflects infections in a community, including people who never see a doctor.</dd>
+</dl>
+</details>
+
+```{=html}
+<script>
+window.PH = (function () {
+  "use strict";
+  // Okabe-Ito categorical palette (readable with the common forms of color
+  // vision deficiency). Okabe-Ito yellow is too faint on white, so it is
+  // swapped for Tol's wine. Color is always paired with a marker shape and a
+  // line dash (below) so series stay distinguishable in grayscale.
+  var CAT = ['#0072B2','#E69F00','#009E73','#CC79A7','#56B4E9','#D55E00','#882255','#000000'];
+  var DASH = ['solid','dash','dot','dashdot'];
+  var SYM = ['circle','square','diamond','triangle-up','triangle-down','x','star','cross'];
+  var GLYPH = ['●','■','◆','▲','▼','✕','★','✚'];  // legend-chip twins of SYM
+  var DIV = [[0,'#2a78d6'],[0.25,'#9ec5f4'],[0.5,'#f2f2f2'],[0.75,'#f4a37f'],[1,'#c2410c']];
+  // PopHIVE choropleth scale: viridis "magma" reversed (light yellow to near-black purple), as in PopHivePlots.
+  var SEQ = [[0.0000,'#FCFDBF'],[0.0323,'#FCEEB0'],[0.0645,'#FDDFA1'],[0.0968,'#FED093'],[0.1290,'#FEC185'],[0.1613,'#FEB27A'],[0.1935,'#FEA26F'],[0.2258,'#FD9366'],[0.2581,'#FB835F'],[0.2903,'#F8745C'],[0.3226,'#F3655C'],[0.3548,'#EC5760'],[0.3871,'#E24D66'],[0.4194,'#D6456C'],[0.4516,'#CA3E72'],[0.4839,'#BD3977'],[0.5161,'#AF347B'],[0.5484,'#A1307E'],[0.5806,'#942C80'],[0.6129,'#882781'],[0.6452,'#7A2282'],[0.6774,'#6D1D81'],[0.7097,'#601880'],[0.7419,'#54137D'],[0.7742,'#461078'],[0.8065,'#38106D'],[0.8387,'#2A115C'],[0.8710,'#1E1149'],[0.9032,'#140E35'],[0.9355,'#0A0923'],[0.9677,'#030313'],[1.0000,'#000004']];
+
+  function colorFor(i) { return CAT[((i % CAT.length) + CAT.length) % CAT.length]; }
+  function dashFor(i) { return DASH[((i % DASH.length) + DASH.length) % DASH.length]; }
+  function symFor(i) { return SYM[((i % SYM.length) + SYM.length) % SYM.length]; }
+  // Direct labels at the right end of each line, nudged apart so they don't
+  // overlap. Used instead of a legend when only a few lines are drawn.
+  // Returns Plotly annotations; positions are in data units of the y axis.
+  function endLabels(traces, yRange) {
+    var span = (yRange[1] - yRange[0]) || 1, gap = span * 0.065, items = [];
+    traces.forEach(function (t) {
+      for (var i = t.y.length - 1; i >= 0; i--) {
+        if (t.y[i] !== null && t.y[i] !== undefined && !isNaN(t.y[i])) {
+          items.push({ x: t.x[i], y: t.y[i], ly: t.y[i], name: t.name, color: t.line.color }); break;
+        }
+      }
+    });
+    items.sort(function (a, b) { return a.ly - b.ly; });
+    for (var k = 1; k < items.length; k++) if (items[k].ly - items[k - 1].ly < gap) items[k].ly = items[k - 1].ly + gap;
+    var over = items.length ? items[items.length - 1].ly - yRange[1] : 0;
+    if (over > 0) items.forEach(function (it) { it.ly -= over; });
+    return items.map(function (it) {
+      return { x: it.x, y: it.ly, xref: 'x', yref: 'y', text: esc(it.name), showarrow: false, xanchor: 'left', xshift: 8,
+               font: { size: 11, color: it.color }, align: 'left' };
+    });
+  }
+  function el(id) { return document.getElementById(id); }
+  function esc(s) { return String(s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
+  function fmtNum(v, decimals) {
+    if (v === null || v === undefined || (typeof v === 'number' && isNaN(v))) return 'N/A';
+    decimals = (decimals === undefined) ? 1 : decimals;
+    return Number(v).toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: decimals });
+  }
+  // Run fn once Plotly has loaded AND the chart's container is actually
+  // visible. Charts in hidden tabs (or far down the page) are built on first
+  // view instead of all at page load, which keeps load fast and means Plotly
+  // never measures a zero-width container.
+  function onReady(rootId, fn) {
+    function start() {
+      var node = el(rootId);
+      if (!('IntersectionObserver' in window) || !node) { fn(); return; }
+      var io = new IntersectionObserver(function (entries) {
+        if (entries.some(function (en) { return en.isIntersecting; })) { io.disconnect(); fn(); }
+      }, { rootMargin: '300px' });
+      io.observe(node);
+    }
+    function check() { if (window.Plotly) start(); else setTimeout(check, 80); }
+    check();
+  }
+  // Expand a choropleth time slice: dense array, or sparse {i: [positions], v: [values]}.
+  function denseZ(zt, n, fill) {
+    if (Array.isArray(zt)) return zt;
+    var out = new Array(n).fill(fill === undefined ? null : fill);
+    for (var k = 0; k < zt.i.length; k++) out[zt.i[k]] = zt.v[k];
+    return out;
+  }
+  // Sparse notes {position: text} -> dense array of strings of length n.
+  function denseNotes(sp, n) {
+    var out = new Array(n).fill('');
+    if (sp) for (var k in sp) out[k] = sp[k];
+    return out;
+  }
+
+  // ------------------------------------------------------------------
+  // Generic multi-series time series with dropdown filters + legend
+  // checkbox toggles. See flu_toolkit.qmd for the
+  // config contract produced by each R chunk.
+  // ------------------------------------------------------------------
+  function renderLineChart(root, cfg) {
+    onReady(root, function () {
+      var XS = cfg.xs || [];
+      var wrap = el(root);
+      var filters = cfg.filters || [];
+      var state = { filters: {}, visible: {}, showRange: !!(cfg.errorBand && cfg.errorBand.default) };
+      filters.forEach(function (f) { state.filters[f.key] = f.default; });
+
+      // Optional "Compare by" mode: cfg.compareBy.groups is a map of
+      // dimension-name -> {label, fixed: {otherDim: value}, seriesOrder,
+      // seriesMeta}. Whichever group is active becomes the toggleable
+      // series (read off l.dims[activeKey] at render time); every other
+      // dimension in that group's `fixed` map is held constant instead of
+      // shown as a dropdown. This is how one chart lets a single legend
+      // compare either by age or by sex without two toggle dimensions at
+      // once, which the data model doesn't otherwise support.
+      //
+      // A group can instead carry `bySource: {sourceValue: {fixed,
+      // seriesOrder, seriesMeta}}` when cfg.compareBy.sourceKey names a
+      // filter (e.g. "source") whose current value should pick which
+      // fixed/seriesOrder/seriesMeta to use -- needed when two merged
+      // datasets share a "Compare by Age/Sex" toggle but have different age
+      // bands or sex codings (e.g. YRBSS high-school ages vs. Epic Cosmos's
+      // full age range). Groups without `bySource` are unaffected.
+      var cmp = cfg.compareBy;
+      if (cmp) state.cmpBy = cmp.default;
+      function activeGroup() {
+        if (!cmp) return null;
+        var g = cmp.groups[state.cmpBy];
+        if (cmp.sourceKey && g.bySource) {
+          return g.bySource[state.filters[cmp.sourceKey]] || { fixed: {}, seriesOrder: [], seriesMeta: {} };
+        }
+        return g;
+      }
+      function curSeriesOrder() { return cmp ? activeGroup().seriesOrder : (cfg.seriesOrder || []); }
+      function curSeriesMeta() { return cmp ? activeGroup().seriesMeta : cfg.seriesMeta; }
+      function curDefaultOn() { return cmp ? (activeGroup().defaultOn || activeGroup().seriesOrder) : (cfg.defaultOn || cfg.seriesOrder); }
+      // A group may name the line dimension that carries its series via `dim`
+      // (several groups can share one dimension, e.g. every demographic
+      // characteristic reads "stratum"); otherwise the group key is the dimension.
+      function seriesIdOf(l) { return cmp ? l.dims[cmp.groups[state.cmpBy].dim || state.cmpBy] : l.series; }
+      // Visible "Compare by" dropdown: list only the groups that have series for the current source.
+      function groupHasSeries(k) {
+        var g = cmp.groups[k];
+        if (cmp.sourceKey && g.bySource) { var b = g.bySource[state.filters[cmp.sourceKey]]; return !!(b && b.seriesOrder && b.seriesOrder.length); }
+        return !!(g.seriesOrder && g.seriesOrder.length);
+      }
+      function cmpOptionsHtml() {
+        var keys = Object.keys(cmp.groups).filter(groupHasSeries);
+        if (keys.indexOf(state.cmpBy) < 0) state.cmpBy = keys.indexOf(cmp.default) > -1 ? cmp.default : keys[0];
+        return keys.map(function (k) {
+          return '<option value="' + esc(k) + '"' + (k === state.cmpBy ? ' selected' : '') + '>' + esc(cmp.groups[k].label) + '</option>';
+        }).join('');
+      }
+
+      function resetVisible() {
+        state.visible = {};
+        var def = curDefaultOn() || [];
+        curSeriesOrder().forEach(function (s) { state.visible[s] = def.indexOf(s) > -1; });
+      }
+      resetVisible();
+
+      // A filter can declare `optionsBy: {key: parentFilterKey, map:
+      // {parentValue: [options]}}` so its dropdown only lists options that
+      // exist for the parent filter's current value.
+      function optionsFor(f) {
+        if (f.optionsBy) {
+          var o = f.optionsBy.map[state.filters[f.optionsBy.key]];
+          if (o) return [].concat(o);
+        }
+        return f.options;
+      }
+      function optionsHtml(f) {
+        var opts = optionsFor(f);
+        var vals = opts.map(function (o) { return (typeof o === 'object') ? o.value : o; });
+        if (vals.indexOf(state.filters[f.key]) < 0) state.filters[f.key] = (vals.indexOf(f.default) > -1) ? f.default : vals[0];
+        return opts.map(function (o) {
+          var val = (typeof o === 'object') ? o.value : o;
+          var lab = (typeof o === 'object') ? o.label : o;
+          return '<option value="' + esc(val) + '"' + (val === state.filters[f.key] ? ' selected' : '') + '>' + esc(lab) + '</option>';
+        }).join('');
+      }
+      function refreshDependents(changedKey) {
+        filters.forEach(function (f) {
+          if (f.optionsBy && f.optionsBy.key === changedKey) {
+            el(root + '-f-' + f.key).innerHTML = optionsHtml(f);
+            if (cmp && cmp.sourceKey === f.key) { resetVisible(); renderLegend(); }
+            refreshDependents(f.key);
+          }
+        });
+      }
+
+      var controlsHtml = '<div class="ph-controls">';
+      filters.forEach(function (f) {
+        controlsHtml += '<span class="ph-control" id="' + root + '-fw-' + f.key + '">' + esc(f.label) + ':' +
+          '<select id="' + root + '-f-' + f.key + '">' + optionsHtml(f) + '</select></span>';
+      });
+      if (cmp && !cmp.hidden) {
+        controlsHtml += '<span class="ph-control">' + esc(cmp.label || 'Compare by') + ':' +
+          '<select id="' + root + '-cmpby">' + cmpOptionsHtml() + '</select></span>';
+      }
+      if (cfg.errorBand) {
+        controlsHtml += '<span class="ph-control"><label style="display:inline-flex;align-items:center;gap:.35rem;cursor:pointer;">' +
+          '<input type="checkbox" id="' + root + '-errband"' + (state.showRange ? ' checked' : '') + '> ' +
+          esc(cfg.errorBand.label || 'Show range') + '</label></span>';
+      }
+      if (cfg.views) {
+        controlsHtml += '<div class="ph-toggle" id="' + root + '-view">' +
+          '<button type="button" data-view="timeline" class="active">Timeline</button>' +
+          ((cmp || (cfg.seriesOrder || []).length > 1) ? '<button type="button" data-view="facet" title="One panel per series">Faceted</button>' : '') +
+          '<button type="button" data-view="season" title="One line per flu season, starting in October">Season overlay</button></div>';
+      }
+      controlsHtml += '</div>';
+
+      wrap.innerHTML = controlsHtml +
+        '<p class="ph-chart-title">' + esc(cfg.title || '') + '</p>' +
+        '<p class="ph-chart-sub" id="' + root + '-sub">' + esc(cfg.subtitle || '') + '</p>' +
+        '<div id="' + root + '-chart" style="width:100%;height:' + (cfg.height || 440) + 'px;"></div>' +
+        '<div class="ph-legend-toggle" id="' + root + '-legend"></div>';
+
+      function renderLegend() {
+        var legendEl = el(root + '-legend');
+        if (!cfg.toggle && !cmp) { legendEl.innerHTML = ''; return; }
+        var order = curSeriesOrder(), meta = curSeriesMeta();
+        legendEl.innerHTML = order.map(function (s, i) {
+          var lab = (meta && meta[s] && meta[s].label) || s;
+          var on = state.visible[s];
+          var cssDash = { solid: 'solid', dash: 'dashed', dot: 'dotted', dashdot: 'dashed' }[dashFor(i)] || 'solid';
+          return '<span class="ph-legend-item' + (on ? '' : ' off') + '" data-series="' + esc(s) + '">' +
+            '<span class="swatch" style="border-top-color:' + colorFor(i) + ';border-top-style:' + cssDash + '"></span>' +
+            '<span class="glyph" style="color:' + colorFor(i) + '">' + GLYPH[i % GLYPH.length] + '</span>' +
+            esc(lab) + '</span>';
+        }).join('');
+      }
+      resetVisible();
+      renderLegend();
+
+      // A group's `fixed` value can be a literal ("Overall") or, when the
+      // fixed dimension should itself be user-selectable (e.g. picking which
+      // age band to hold fixed while comparing by sex), an object
+      // {fromFilter: "filterKey"} that reads the current value of a filter
+      // dropdown instead.
+      function resolveFixed(v) {
+        return (v && typeof v === 'object' && v.fromFilter) ? state.filters[v.fromFilter] : v;
+      }
+      // Lines with `q` hold the "smooth" and "scaled" displays together (see
+      // build_q_lines in _flu_dashboard_utils.R); decode the y values for
+      // whichever display is selected.
+      function lineY(l) {
+        if (!l.q) return l.y;
+        if (state.filters.display === 'scaled') {
+          var k = l.step / l.rng * 100;
+          return l.q.map(function (v) { return v * k; });
+        }
+        return l.q.map(function (v) { return l.lo + v * l.step; });
+      }
+      function matches(l) {
+        if (l.qModes && l.qModes.indexOf(state.filters.display) < 0) return false;
+        // Only check filter keys that are actually dimensions on this line --
+        // a filter can exist purely to feed a compareBy group's fromFilter
+        // (see resolveFixed) without being one of dim_cols itself.
+        for (var k in state.filters) { if (l.dims.hasOwnProperty(k) && l.dims[k] !== state.filters[k]) return false; }
+        if (cmp) {
+          var fixed = activeGroup().fixed || {};
+          for (var k2 in fixed) { if (l.dims[k2] !== resolveFixed(fixed[k2])) return false; }
+        }
+        return true;
+      }
+
+      // Filters can declare `showWhen: {cmpBy, otherFilterEq}` to stay hidden
+      // except when relevant (e.g. an age-picker that only matters while
+      // "Compare by Sex" is active for a specific data source).
+      function updateFilterVisibility() {
+        filters.forEach(function (f) {
+          var show = true;
+          if (f.showWhen) {
+            if (f.showWhen.cmpBy && (!cmp || state.cmpBy !== f.showWhen.cmpBy)) show = false;
+            if (f.showWhen.cmpNot && cmp && state.cmpBy === f.showWhen.cmpNot) show = false;
+            if (show && f.showWhen.otherFilterEq) {
+              for (var k3 in f.showWhen.otherFilterEq) {
+                if (state.filters[k3] !== f.showWhen.otherFilterEq[k3]) show = false;
+              }
+            }
+          }
+          if (f.hideIfSingle && optionsFor(f).length <= 1) show = false;
+          var wEl = el(root + '-fw-' + f.key);
+          if (wEl) wEl.style.display = show ? '' : 'none';
+        });
+      }
+
+      function currentYTitle() {
+        if (cfg.unitFilterKey && cfg.yTitleMap) return cfg.yTitleMap[state.filters[cfg.unitFilterKey]] || cfg.yTitle || '';
+        return cfg.yTitle || '';
+      }
+      function currentYUnit() {
+        if (cfg.unitFilterKey && cfg.yUnitMap) return cfg.yUnitMap[state.filters[cfg.unitFilterKey]] || '';
+        return cfg.yUnit || '';
+      }
+      function currentXTitle() {
+        if (cfg.unitFilterKey && cfg.xTitleMap) return cfg.xTitleMap[state.filters[cfg.unitFilterKey]] || cfg.xTitle || '';
+        return cfg.xTitle || '';
+      }
+      function currentDecimals() {
+        if (cfg.unitFilterKey && cfg.decimalsMap) {
+          // (decimalsMap is keyed by the unitFilterKey filter's value)
+          var d = cfg.decimalsMap[state.filters[cfg.unitFilterKey]];
+          if (d !== undefined) return d;
+        }
+        return cfg.decimals === undefined ? 1 : cfg.decimals;
+      }
+
+      function render() {
+        var filtered = (cfg.lines || []).filter(matches);
+        var order = curSeriesOrder(), meta = curSeriesMeta();
+        var useToggle = cfg.toggle || !!cmp;
+        var traceUnits = [];
+        var traces = filtered
+          .filter(function (l) { return !useToggle || state.visible[seriesIdOf(l)]; })
+          .map(function (l) {
+            var sid = seriesIdOf(l);
+            var idx = order.indexOf(sid);
+            var m = (meta && meta[sid]) || {};
+            var label = m.label || sid;
+            // Per-series native units (cfg.seriesUnits) show in the hover
+            // whenever the chart isn't in a rescaled view.
+            var unit = (cfg.seriesUnits && cfg.unitFilterKey && state.filters[cfg.unitFilterKey] !== 'scaled' && cfg.seriesUnits[sid])
+              ? ' ' + cfg.seriesUnits[sid] : currentYUnit();
+            traceUnits.push(unit);
+            var xv = l.x.map(function (i) { return XS[i]; });
+            var notes = denseNotes(l.note, l.x.length);
+            // The IQR line is shown in the hover text whenever the line
+            // carries Q1/Q3 offsets, independent of whether the visual
+            // error-bar toggle (cfg.errorBand) is on -- the toggle only
+            // controls the on-chart whiskers, not the hover detail.
+            var hasRange = !!(l.errUp && l.errDown);
+            var ly = lineY(l);
+            var rangeText = hasRange ? ly.map(function (yv, i) {
+              var down = l.errDown[i], up = l.errUp[i];
+              if (yv === null || yv === undefined || (!down && !up)) return '';
+              var lo = (yv - down).toFixed(currentDecimals());
+              var hi = (yv + up).toFixed(currentDecimals());
+              return '<br>IQR: ' + lo + '–' + hi + unit;
+            }) : notes.map(function () { return ''; });
+            var customdata = notes.map(function (n, i) { return [n, rangeText[i]]; });
+            var trace = {
+              // cfg.zeroAsGap: zeros are not plotted and the line is interrupted there
+              x: xv, y: cfg.zeroAsGap ? ly.map(function (v) { return v === 0 ? null : v; }) : ly, connectgaps: false, customdata: customdata, type: 'scatter', mode: 'lines+markers',
+              name: label, legendgroup: sid,
+              line: { color: colorFor(idx), dash: dashFor(idx), width: 2.25 },
+              marker: { color: colorFor(idx), size: 6, symbol: symFor(idx) },
+              hovertemplate: '<b>' + esc(label) + '</b><br>%{x}: %{y:.' + currentDecimals() + 'f}' + unit + '%{customdata[0]}%{customdata[1]}<extra></extra>'
+            };
+            if (cfg.errorBand && state.showRange && hasRange) {
+              trace.error_y = { type: 'data', symmetric: false, array: l.errUp, arrayminus: l.errDown, thickness: 1.25, width: 3, color: colorFor(idx) };
+            }
+            return trace;
+          });
+        var layout = {
+          margin: { t: 10, b: 45, l: 60, r: 20 }, paper_bgcolor: 'white', plot_bgcolor: 'white',
+          font: { family: 'Rubik, sans-serif', color: '#00356b', size: 11 }, hovermode: 'closest',
+          xaxis: { title: currentXTitle(), gridcolor: 'white', zeroline: false, type: 'category', categoryorder: 'category ascending', nticks: 12, tickangle: 0, automargin: true },
+          yaxis: { title: currentYTitle(), gridcolor: '#e5e5e5', griddash: 'dash', zeroline: false, rangemode: cfg.yFromZero === false ? 'normal' : 'tozero' },
+          showlegend: !useToggle && order.length > 1,  // no legend when it would only name one category
+          legend: { orientation: 'h', x: 0.01, y: 1.12, yanchor: 'bottom' }
+        };
+        var chartDiv = el(root + '-chart');
+        var view = state.view || 'timeline';
+        var hgt = cfg.height || 440;
+        var sub = el(root + '-sub'); sub.textContent = cfg.subtitle || '';
+        if (view === 'facet' && traces.length < 2) view = 'timeline';
+        if (view === 'season') {
+          // One line per flu season (starting 1 October) for the first visible series.
+          var src = traces[0], seasonTr = [];
+          if (src) {
+            var k0 = Date.UTC(2001, 9, 1), bySeason = {}, seasons = [];
+            src.x.forEach(function (xs, i) {
+              var yv = src.y[i], m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(xs);
+              if (yv === null || yv === undefined || !m) return;
+              var yr = +m[1], mo = +m[2] - 1, dy = +m[3], s = mo >= 9 ? yr : yr - 1;
+              var days = (Date.UTC(yr, mo, dy) - Date.UTC(s, 9, 1)) / 864e5;
+              var lab = s + '-' + String((s + 1) % 100).padStart(2, '0');
+              if (!bySeason[lab]) { bySeason[lab] = { x: [], y: [], c: [] }; seasons.push(lab); }
+              bySeason[lab].x.push(new Date(k0 + days * 864e5).toISOString().slice(0, 10));
+              bySeason[lab].y.push(yv); bySeason[lab].c.push(src.customdata[i]);
+            });
+            seasons.sort();
+            seasons = seasons.filter(function (s) { return bySeason[s].x.length >= 3; });
+            seasons.forEach(function (s, k) {
+              var latest = (k === seasons.length - 1), b = bySeason[s];
+              seasonTr.push({
+                x: b.x, y: b.y, customdata: b.c, type: 'scatter', mode: 'lines', connectgaps: false, name: s,
+                line: { color: latest ? '#00356b' : colorFor(k), width: latest ? 3.5 : 1.75 },
+                hovertemplate: '<b>' + esc(src.name) + ', ' + s + '</b><br>%{x|%b %d}: %{y:.' + currentDecimals() + 'f}' + traceUnits[0] + '%{customdata[0]}<extra></extra>'
+              });
+            });
+            sub.textContent = (cfg.subtitle ? cfg.subtitle + ' ' : '') + 'Showing ' + src.name + ' by flu season (latest season in dark blue). Click a legend entry to choose a different series.';
+          }
+          traces = seasonTr;
+          layout.xaxis = { title: 'Month of flu season (starting October)', type: 'date', tickformat: '%b', tick0: '2001-10-01', dtick: 'M1',
+                           range: ['2001-10-01', '2002-09-30'], gridcolor: '#f0f0f0', zeroline: false };
+          layout.showlegend = true;
+          layout.legend = { orientation: 'h', x: 0.01, y: 1.12, yanchor: 'bottom' };
+        } else if (view === 'facet') {
+          // One stacked panel per visible series, sharing the time axis.
+          var n = traces.length, gap = 0.035, ph = (1 - gap * (n - 1)) / n, anns = [];
+          hgt = Math.max(hgt, n * 150);
+          traces.forEach(function (t, i) {
+            var sfx = i ? String(i + 1) : '', top = 1 - i * (ph + gap);
+            t.xaxis = 'x' + sfx; t.yaxis = 'y' + sfx;
+            layout['yaxis' + sfx] = { domain: [top - ph, top], gridcolor: '#e5e5e5', griddash: 'dash', zeroline: false, rangemode: 'tozero' };
+            layout['xaxis' + sfx] = { type: 'date', anchor: 'y' + sfx, matches: i ? 'x' : undefined, showticklabels: i === n - 1,
+                                      gridcolor: '#f5f5f5', zeroline: false };
+            anns.push({ text: '<b>' + esc(t.name) + '</b>', xref: 'paper', yref: 'paper', x: 0, y: top, xanchor: 'left', yanchor: 'bottom',
+                        showarrow: false, font: { size: 11, color: colorFor(i) } });
+          });
+          layout.annotations = anns; layout.showlegend = false;
+          layout.margin = { t: 10, b: 45, l: 60, r: 20 };
+          sub.textContent = (cfg.subtitle ? cfg.subtitle + ' ' : '') + 'Each panel has its own vertical scale, so compare timing across panels, not heights.';
+        } else if (traces.length >= 2 && traces.length <= 6) {
+          // Few lines: pad the y range so lines are not cut off at the edges.
+          var ymin = Infinity, ymax = -Infinity;
+          traces.forEach(function (t) {
+            t.y.forEach(function (v, i) {
+              if (v === null || v === undefined || isNaN(v)) return;
+              var hi = v + ((t.error_y && t.error_y.array[i]) || 0), lo = v - ((t.error_y && t.error_y.arrayminus[i]) || 0);
+              if (hi > ymax) ymax = hi; if (lo < ymin) ymin = lo;
+            });
+          });
+          if (isFinite(ymax)) {
+            if (cfg.yFromZero !== false) ymin = Math.min(0, ymin);
+            var pad = (ymax - ymin || 1) * 0.06;
+            var yr = [cfg.yFromZero !== false && ymin === 0 ? 0 : ymin - pad, ymax + pad];
+            layout.yaxis.range = yr;
+            // No on-chart line labels: series are named in the legend / legend toggles below the chart.
+          }
+        }
+        if (cfg.refLine && view !== 'facet') {
+          layout.shapes = [{ type: 'line', xref: 'paper', x0: 0, x1: 1, yref: 'y', y0: cfg.refLine.y, y1: cfg.refLine.y,
+                             line: { color: '#555555', width: 1.25, dash: 'dash' } }];
+          layout.annotations = (layout.annotations || []).concat([{ xref: 'paper', x: 0.005, yref: 'y', y: cfg.refLine.y, text: esc(cfg.refLine.label),
+                             showarrow: false, xanchor: 'left', yanchor: 'bottom', font: { size: 10, color: '#555555' } }]);
+        }
+        if (state.lastView !== view) { try { Plotly.purge(chartDiv); } catch (err) {} state.lastView = view; }
+        chartDiv.style.height = hgt + 'px';
+        Plotly.react(chartDiv, traces, layout, { displayModeBar: false, responsive: true });
+      }
+
+      if (cfg.views) {
+        el(root + '-view').addEventListener('click', function (e) {
+          var b = e.target.closest('button'); if (!b) return;
+          state.view = b.getAttribute('data-view');
+          el(root + '-view').querySelectorAll('button').forEach(function (btn) { btn.classList.toggle('active', btn === b); });
+          if (state.view === 'season') {  // season overlay shows a single series: keep the first visible one
+            var firstOn = null;
+            curSeriesOrder().forEach(function (s) { if (state.visible[s] && firstOn === null) firstOn = s; });
+            curSeriesOrder().forEach(function (s) { state.visible[s] = (s === firstOn); });
+            renderLegend();
+          }
+          render();
+        });
+      }
+
+      filters.forEach(function (f) {
+        el(root + '-f-' + f.key).addEventListener('change', function (e) {
+          state.filters[f.key] = e.target.value;
+          if (cmp && cmp.sourceKey === f.key) {
+            if (!cmp.hidden) el(root + '-cmpby').innerHTML = cmpOptionsHtml();
+            resetVisible(); renderLegend();
+          }
+          refreshDependents(f.key);
+          updateFilterVisibility();
+          render();
+        });
+      });
+      if (cmp && !cmp.hidden) {
+        el(root + '-cmpby').addEventListener('change', function (e) {
+          state.cmpBy = e.target.value; resetVisible(); renderLegend(); updateFilterVisibility(); render();
+        });
+      }
+      if (cfg.errorBand) {
+        el(root + '-errband').addEventListener('change', function (e) {
+          state.showRange = e.target.checked; render();
+        });
+      }
+      var legendEl = el(root + '-legend');
+      legendEl.addEventListener('click', function (e) {
+        var item = e.target.closest('.ph-legend-item');
+        if (!item) return;
+        var s = item.getAttribute('data-series');
+        if (state.view === 'season') {  // single-select in season overlay
+          curSeriesOrder().forEach(function (o) { state.visible[o] = (o === s); });
+          renderLegend();
+        } else {
+          state.visible[s] = !state.visible[s];
+          item.classList.toggle('off', !state.visible[s]);
+        }
+        render();
+      });
+      updateFilterVisibility();
+      render();
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // Choropleth (state or county) with a measure dropdown + time slider.
+  // ------------------------------------------------------------------
+  function renderChoropleth(root, cfg) {
+    onReady(root, function () {
+      var wrap = el(root);
+      var byId = {}; (cfg.measures || []).forEach(function (m) { byId[m.id] = m; });
+      var extraFilters = cfg.filters || [];
+      var stateF = {}; extraFilters.forEach(function (f) { stateF[f.key] = f.default; });
+      var curIdx = 0;
+      // cfg.levelToggle adds a State | County switch; measures are then
+      // limited to the chosen level and the other dropdown filters (which
+      // only describe the state-level measures) are hidden for counties.
+      var curLevel = cfg.levelToggle ? 'state' : null;
+
+      function visibleMeasures() {
+        return cfg.measures.filter(function (m) {
+          if (curLevel && m.level !== curLevel) return false;
+          if (curLevel === 'county') return true;
+          var tags = m.tags || {};
+          for (var k in stateF) { if (tags[k] !== undefined && String(tags[k]) !== String(stateF[k])) return false; }
+          return true;
+        });
+      }
+      var curMeasure = cfg.defaultMeasure || visibleMeasures()[0].id;
+
+      var controlsHtml = '<div class="ph-controls">';
+      if (cfg.levelToggle) {
+        controlsHtml += '<div class="ph-toggle" id="' + root + '-level">' +
+          '<button type="button" data-level="state" class="active">State</button>' +
+          '<button type="button" data-level="county">County</button></div>';
+      }
+      extraFilters.forEach(function (f) {
+        controlsHtml += '<span class="ph-control" id="' + root + '-fw-' + f.key + '">' + esc(f.label) + ':' +
+          '<select id="' + root + '-f-' + f.key + '">' +
+          f.options.map(function (o) {
+            var val = (typeof o === 'object') ? o.value : o;
+            var lab = (typeof o === 'object') ? o.label : o;
+            return '<option value="' + esc(val) + '"' + (val === f.default ? ' selected' : '') + '>' + esc(lab) + '</option>';
+          }).join('') +
+          '</select></span>';
+      });
+      controlsHtml += '<span class="ph-control" id="' + root + '-measurewrap">' + esc(cfg.measureLabel || 'Measure') + ':<select id="' + root + '-measure"></select></span>';
+      var swarmOk = cfg.beeswarm === true,  // opt-in; the stacked beeswarm charts replaced the Map | Beeswarm toggle
+ curView = 'map', curStateFips = cfg.stateOptions ? cfg.stateOptions[0].value : null;
+      if (cfg.stateOptions) {  // county beeswarm: one state at a time
+        controlsHtml += '<span class="ph-control" id="' + root + '-stwrap" style="display:none">State:<select id="' + root + '-st">' +
+          cfg.stateOptions.map(function (o) { return '<option value="' + esc(o.value) + '">' + esc(o.label) + '</option>'; }).join('') + '</select></span>';
+      }
+      if (swarmOk) {
+        controlsHtml += '<div class="ph-toggle" id="' + root + '-viewtog">' +
+          '<button type="button" data-view="map" class="active">Map</button>' +
+          '<button type="button" data-view="swarm" title="One dot per state on a single value axis">Beeswarm</button></div>';
+      }
+      controlsHtml += '</div>';
+
+      wrap.innerHTML = controlsHtml +
+        '<p class="ph-chart-title" id="' + root + '-title"></p>' +
+        '<p class="ph-chart-sub" id="' + root + '-sub"></p>' +
+        '<div id="' + root + '-map" style="width:100%;height:' + (cfg.height || 480) + 'px;"></div>' +
+        '<p class="ph-chart-sub" id="' + root + '-greynote">Grey = no data available for this selection.</p>' +
+        '<div class="ph-slider-row" id="' + root + '-sliderrow">' +
+        '<span class="ph-period-label" id="' + root + '-period"></span>' +
+        '<input type="range" id="' + root + '-slider" min="0" max="1" value="0" step="1" aria-label="time period"></div>';
+
+      function currentMeasure() { return byId[curMeasure]; }
+
+      // Min/max of a measure across every time slice (cached on the measure).
+      function fixedRange(m) {
+        if (m._rng) return m._rng;
+        var lo = Infinity, hi = -Infinity, n = (m.level === 'county' ? window.PH_GEO_COUNTY : window.PH_GEO_STATE).locs.length;
+        m.z.forEach(function (zt) {
+          var vals = Array.isArray(zt) ? zt : zt.v;
+          for (var k = 0; k < vals.length; k++) {
+            var v = vals[k];
+            if (v === null || v === undefined || isNaN(v)) continue;
+            if (v < lo) lo = v; if (v > hi) hi = v;
+          }
+        });
+        m._rng = isFinite(lo) ? [lo, hi] : [undefined, undefined];
+        return m._rng;
+      }
+
+      // The State | County toggle only appears when the selected source has a county view
+      // (a county measure whose tags match the current dropdown filters).
+      function countyAvailable() {
+        return cfg.measures.some(function (m) {
+          if (m.level !== 'county') return false;
+          var tags = m.tags || {};
+          for (var k in stateF) { if (tags[k] !== undefined && String(tags[k]) !== String(stateF[k])) return false; }
+          return true;
+        });
+      }
+      function syncLevelToggle() {
+        if (!cfg.levelToggle) return;
+        var ok = countyAvailable();
+        el(root + '-level').style.display = ok ? '' : 'none';
+        if (!ok && curLevel === 'county') {
+          curLevel = 'state';
+          el(root + '-level').querySelectorAll('button').forEach(function (btn) { btn.classList.toggle('active', btn.getAttribute('data-level') === 'state'); });
+        }
+      }
+
+      function rebuildMeasureOptions() {
+        syncLevelToggle();
+        var vis = visibleMeasures();
+        if (!vis.length) return;
+        if (!vis.some(function (m) { return m.id === curMeasure; })) curMeasure = vis[0].id;
+        el(root + '-measure').innerHTML = vis.map(function (m) {
+          return '<option value="' + esc(m.id) + '"' + (m.id === curMeasure ? ' selected' : '') + '>' + esc(m.label) + '</option>';
+        }).join('');
+        el(root + '-measurewrap').style.display = (vis.length > 1 || (!curLevel && cfg.measures.length > 1)) ? 'inline' : 'none';
+        extraFilters.forEach(function (f) {
+          el(root + '-fw-' + f.key).style.display = (curLevel === 'county') ? 'none' : '';
+        });
+      }
+
+      function render() {
+        var m = currentMeasure();
+        if (curIdx > m.times.length - 1) curIdx = m.times.length - 1;
+        el(root + '-slider').max = Math.max(0, m.times.length - 1);
+        el(root + '-slider').value = curIdx;
+        el(root + '-sliderrow').style.display = m.times.length > 1 ? 'flex' : 'none';
+        el(root + '-period').textContent = String(m.times[curIdx]);
+        el(root + '-title').textContent = m.title || m.label;
+        el(root + '-sub').textContent = m.sub || '';
+
+        var geo = (m.level === 'county') ? window.PH_GEO_COUNTY : window.PH_GEO_STATE;
+        var z = denseZ(m.z[curIdx], geo.locs.length);
+        var notes = m.extra
+          ? denseZ(m.extra[curIdx], geo.locs.length, 0).map(function (k) { return k ? m.noteTbl[k - 1] : ''; })
+          : z.map(function () { return ''; });
+
+        var isCty = (m.level === 'county');
+        var swarmAvail = swarmOk && (!isCty || !!cfg.stateOptions);
+        var useSwarm = swarmAvail && curView === 'swarm';
+        if (swarmOk) el(root + '-viewtog').style.display = swarmAvail ? '' : 'none';
+        if (cfg.stateOptions) el(root + '-stwrap').style.display = (useSwarm && isCty) ? '' : 'none';
+        el(root + '-greynote').style.display = useSwarm ? 'none' : '';
+        var mapDiv = el(root + '-map');
+        if (mapDiv._phSwarm !== useSwarm) { try { Plotly.purge(mapDiv); } catch (err) {} mapDiv._phSwarm = useSwarm; }
+        if (useSwarm) {
+          // Beeswarm: x = value, y = packed offset so dots never overlap (computed in pixel space).
+          var pts = [];
+          for (var q = 0; q < z.length; q++) {
+            if (z[q] === null || z[q] === undefined) continue;
+            if (isCty && String(geo.locs[q]).substr(0, 2) !== curStateFips) continue;
+            pts.push({ v: z[q], loc: geo.locs[q], lab: geo.labels[q], note: notes[q] });
+          }
+          pts.sort(function (a, b) { return a.v - b.v; });
+          var W = Math.max(mapDiv.clientWidth - 90, 300), D = isCty ? 13 : 24;
+          var vmin = pts.length ? pts[0].v : 0, vmax = pts.length ? pts[pts.length - 1].v : 1;
+          var span = (vmax - vmin) || 1, placed = [];
+          pts.forEach(function (p) {
+            p.px = (p.v - vmin) / span * W;
+            var cands = [0];
+            placed.forEach(function (o) {
+              var dx = Math.abs(o.px - p.px);
+              if (dx < D) { var dy = Math.sqrt(D * D - dx * dx); cands.push(o.py + dy, o.py - dy); }
+            });
+            cands.sort(function (a, b) { return Math.abs(a) - Math.abs(b); });
+            for (var c = 0; c < cands.length; c++) {
+              var ok = placed.every(function (o) { var dx = o.px - p.px, dy = o.py - cands[c]; return dx * dx + dy * dy >= D * D - 1e-6; });
+              if (ok) { p.py = cands[c]; break; }
+            }
+            if (p.py === undefined) p.py = 0;
+            placed.push(p);
+          });
+          var sorted = pts.map(function (p) { return p.v; }), med = sorted.length ? (sorted[Math.floor((sorted.length - 1) / 2)] + sorted[Math.ceil((sorted.length - 1) / 2)]) / 2 : 0;
+          var maxOff = Math.max.apply(null, pts.map(function (p) { return Math.abs(p.py); }).concat([D]));
+          var dec = (m.decimals === undefined ? 1 : m.decimals);
+          var swarm = {
+            type: 'scatter', mode: 'markers+text', x: pts.map(function (p) { return p.v; }), y: pts.map(function (p) { return p.py; }),
+            text: pts.map(function (p) { return isCty ? '' : p.loc; }), textposition: 'middle center', textfont: { size: 8, color: '#ffffff' },
+            customdata: pts.map(function (p) { return [p.lab, p.note]; }),
+            marker: { size: D - 2, color: '#0072B2', line: { color: '#ffffff', width: 1 } },
+            hovertemplate: '<b>%{customdata[0]}</b><br>' + esc(m.label) + ': %{x:.' + dec + 'f}' + (m.unit ? ' ' + m.unit : '') + '%{customdata[1]}<extra></extra>'
+          };
+          var medLine = { type: 'line', xref: 'x', yref: 'paper', x0: med, x1: med, y0: 0, y1: 1, line: { color: '#D55E00', width: 1.5, dash: 'dash' } };
+          var unitWord = isCty ? 'counties' : 'states';
+          var swarmLayout = {
+            margin: { t: 20, b: 55, l: 20, r: 20 }, paper_bgcolor: 'white', plot_bgcolor: 'white',
+            font: { family: 'Rubik, sans-serif', color: '#00356b', size: 11 }, showlegend: false, hovermode: 'closest',
+            xaxis: { title: (m.title || m.label) + (m.unit ? ' (' + m.unit + ')' : ''), gridcolor: '#e5e5e5', griddash: 'dash', zeroline: false },
+            yaxis: { visible: false, range: [-(maxOff + D), maxOff + D], fixedrange: true },
+            shapes: [medLine],
+            annotations: [{ xref: 'x', yref: 'paper', x: med, y: 1, text: 'Median of ' + pts.length + ' ' + unitWord + ' with data: ' + fmtNum(med, dec), showarrow: false, yanchor: 'bottom', font: { size: 10, color: '#D55E00' } }]
+          };
+          mapDiv.style.height = Math.max(260, 2 * (maxOff + D) + 90) + 'px';
+          Plotly.react(mapDiv, [swarm], swarmLayout, { displayModeBar: false, responsive: true });
+          return;
+        }
+        mapDiv.style.height = (cfg.height || 480) + 'px';
+
+        // Two layers: a flat grey base covering every location (so "no
+        // data" reads as a deliberate grey, not blank white, and still
+        // gets its own hover), then the real choropleth on top wherever a
+        // value exists.
+        var validIdx = [];
+        for (var i = 0; i < z.length; i++) { if (z[i] !== null && z[i] !== undefined) validIdx.push(i); }
+        // Connecticut has two county-level geographies: the 8 old counties (09001-09015,
+        // data through 2021) and the 9 planning regions (09110-09190, 2022 on). Grey in
+        // only the one this period actually uses, so the other does not draw a ghost
+        // layer over/under it.
+        var ctOld = false, ctNew = false;
+        if (isCty) validIdx.forEach(function (i) {
+          var l = String(geo.locs[i]);
+          if (l.substr(0, 2) === '09') { if (l.charAt(2) === '1' && +l.substr(3) >= 10) ctNew = true; else ctOld = true; }
+        });
+        var baseIdx = [];
+        for (var b = 0; b < geo.locs.length; b++) {
+          var bl = String(geo.locs[b]);
+          if (isCty && bl.substr(0, 2) === '09') {
+            var isNewCt = bl.charAt(2) === '1' && +bl.substr(3) >= 10;
+            if (isNewCt && !ctNew && ctOld) continue;
+            if (!isNewCt && ctNew && !ctOld) continue;
+          }
+          baseIdx.push(b);
+        }
+        var baseTrace = {
+          type: 'choropleth', locations: baseIdx.map(function (b) { return geo.locs[b]; }), z: baseIdx.map(function () { return 1; }),
+          customdata: baseIdx.map(function (b) { return geo.labels[b]; }), showscale: false, colorscale: [[0, '#cfcfcf'], [1, '#cfcfcf']],
+          marker: { line: { color: '#ffffff', width: isCty ? 0.4 : 0.5 } },
+          hovertemplate: '<b>%{customdata}</b><br>No data available<extra></extra>'
+        };
+        var dataTrace = {
+          type: 'choropleth',
+          locations: validIdx.map(function (i) { return geo.locs[i]; }),
+          z: validIdx.map(function (i) { return z[i]; }),
+          customdata: validIdx.map(function (i) { return [geo.labels[i], notes[i]]; }),
+          colorscale: m.diverging ? DIV : SEQ, reversescale: !!m.reverse, marker: { line: { color: '#ffffff', width: isCty ? 0.4 : 0.5 } },
+          // Fixed color range over ALL time periods of this measure, so colors
+          // mean the same thing as the slider moves.
+          zmin: m.diverging ? m.diverging.min : fixedRange(m)[0], zmax: m.diverging ? m.diverging.max : fixedRange(m)[1],
+          colorbar: { title: { text: m.unit || '', font: { size: 10 } }, thickness: 14 },
+          hovertemplate: '<b>%{customdata[0]}</b><br>' + esc(m.label) + ': %{z:.' + (m.decimals === undefined ? 1 : m.decimals) + 'f}' + (m.unit ? ' ' + m.unit : '') + '%{customdata[1]}<extra></extra>'
+        };
+        [baseTrace, dataTrace].forEach(function (t) {
+          if (m.level === 'county') { t.geojson = window.PH_COUNTIES_GEOJSON; t.featureidkey = 'id'; }
+          else { t.locationmode = 'USA-states'; }
+        });
+        var layout = {
+          margin: { t: 0, b: 0, l: 0, r: 0 }, paper_bgcolor: 'white',
+          font: { family: 'Rubik, sans-serif', color: '#00356b', size: 11 },
+          geo: { scope: 'usa', projection: { type: 'albers usa' }, showlakes: false, lakecolor: 'white' }
+        };
+        Plotly.react(root + '-map', [baseTrace, dataTrace], layout, { displayModeBar: false, responsive: true });
+      }
+
+      el(root + '-measure').addEventListener('change', function (e) { curMeasure = e.target.value; curIdx = currentMeasure().times.length - 1; render(); });
+      el(root + '-slider').addEventListener('input', function (e) { curIdx = +e.target.value; render(); });
+      if (cfg.stateOptions) {
+        el(root + '-st').addEventListener('change', function (e) { curStateFips = e.target.value; render(); });
+      }
+      if (swarmOk) {
+        el(root + '-viewtog').addEventListener('click', function (e) {
+          var b = e.target.closest('button'); if (!b) return;
+          curView = b.getAttribute('data-view');
+          el(root + '-viewtog').querySelectorAll('button').forEach(function (btn) { btn.classList.toggle('active', btn === b); });
+          render();
+        });
+      }
+      extraFilters.forEach(function (f) {
+        el(root + '-f-' + f.key).addEventListener('change', function (e) {
+          stateF[f.key] = e.target.value; rebuildMeasureOptions(); curIdx = currentMeasure().times.length - 1; render();
+        });
+      });
+      if (cfg.levelToggle) {
+        el(root + '-level').addEventListener('click', function (e) {
+          var b = e.target.closest('button'); if (!b) return;
+          curLevel = b.getAttribute('data-level');
+          el(root + '-level').querySelectorAll('button').forEach(function (btn) { btn.classList.toggle('active', btn === b); });
+          rebuildMeasureOptions(); curIdx = currentMeasure().times.length - 1; render();
+        });
+      }
+      rebuildMeasureOptions();
+      curIdx = currentMeasure().times.length - 1;
+      render();
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // Small-multiple horizontal bar grid (e.g., top-5 causes of injury).
+  // Hand-rolled HTML/CSS bars rather than a Plotly bar trace: this is the
+  // only chart in the dashboard that would need Plotly's cartesian "bar"
+  // module, and every other chart only needs "choropleth" (maps) or plain
+  // "scatter" (lines/points) -- pulling in bar support would mean shipping
+  // the full ~4.5MB Plotly bundle instead of the ~1.2MB geo-only one, for
+  // the sake of one chart. A plain div-based bar is lighter anyway.
+  // ------------------------------------------------------------------
+  function renderBarGrid(root, cfg) {
+    var wrap = el(root);
+    var filters = cfg.filters || [];
+    var stateF = {}; filters.forEach(function (f) { stateF[f.key] = f.default; });
+
+    var controlsHtml = '<div class="ph-controls">';
+    filters.forEach(function (f) {
+      controlsHtml += '<span class="ph-control">' + esc(f.label) + ':' +
+        '<select id="' + root + '-f-' + f.key + '">' +
+        f.options.map(function (o) {
+          var val = (typeof o === 'object') ? o.value : o;
+          var lab = (typeof o === 'object') ? o.label : o;
+          return '<option value="' + esc(val) + '"' + (val === f.default ? ' selected' : '') + '>' + esc(lab) + '</option>';
+        }).join('') +
+        '</select></span>';
+    });
+    controlsHtml += '</div>';
+    var gridHtml = '<div class="ph-grid-2">' + cfg.panels.map(function (p) {
+      return '<div><p class="ph-chart-title">' + esc(p.title) + '</p><div class="ph-bars" id="' + root + '-' + p.id + '"></div></div>';
+    }).join('') + '</div>';
+    wrap.innerHTML = controlsHtml + gridHtml + '<div class="ph-tooltip" id="' + root + '-tip"></div>';
+    var tip = el(root + '-tip');
+
+    function render() {
+      cfg.panels.forEach(function (p) {
+        var rows = p.rows.filter(function (r) {
+          for (var k in stateF) { if (String(r[k]) !== String(stateF[k])) return false; }
+          return r.rank <= (cfg.topN || 5);
+        }).sort(function (a, b) { return a.rank - b.rank; });
+        var maxVal = Math.max.apply(null, rows.map(function (r) { return r.value; }).concat([1]));
+        el(root + '-' + p.id).innerHTML = rows.map(function (r) {
+          var pct = maxVal ? (100 * r.value / maxVal) : 0;
+          var tipText = '<b>' + esc(r.rank + '. ' + r.label) + '</b><br>Estimated ' + esc(cfg.valueLabel || 'count') + ': ' +
+            fmtNum(r.value, 0) + '<br>' + fmtNum(r.pct_of_all, 1) + '% of all cases<br>n sampled: ' + fmtNum(r.n_sampled, 0) +
+            (r.unstable ? ' (suppressed / small sample - interpret with caution)' : '');
+          return '<div class="ph-bar-row" data-tip="' + esc(tipText) + '">' +
+            '<span class="ph-bar-label">' + r.rank + '. ' + esc(r.label) + '</span>' +
+            '<span class="ph-bar-track"><span class="ph-bar-fill" style="width:' + pct.toFixed(1) + '%"></span></span>' +
+            '<span class="ph-bar-value">' + fmtNum(r.value, 0) + '</span></div>';
+        }).join('') || '<p class="ph-chart-sub">No data for this selection.</p>';
+      });
+    }
+
+    wrap.addEventListener('mouseover', function (e) {
+      var row = e.target.closest('.ph-bar-row');
+      if (!row) return;
+      tip.innerHTML = row.getAttribute('data-tip');
+      tip.style.display = 'block';
+    });
+    wrap.addEventListener('mousemove', function (e) {
+      if (tip.style.display === 'block') { tip.style.left = (e.pageX + 14) + 'px'; tip.style.top = (e.pageY + 14) + 'px'; }
+    });
+    wrap.addEventListener('mouseout', function (e) {
+      if (!e.relatedTarget || !e.relatedTarget.closest('.ph-bar-row')) tip.style.display = 'none';
+    });
+
+    filters.forEach(function (f) {
+      el(root + '-f-' + f.key).addEventListener('change', function (e) { stateF[f.key] = e.target.value; render(); });
+    });
+    render();
+  }
+
+  // ------------------------------------------------------------------
+  // Dumbbell: one row per state / age group / race group, a dot for season A
+  // and a dot for season B joined by a line, so the change is the gap.
+  // Data are dictionary-coded columns (cfg.dict / cfg.cols), see R chunk.
+  // ------------------------------------------------------------------
+  function renderDumbbell(root, cfg) {
+    onReady(root, function () {
+      var wrap = el(root), D = cfg.dict, C = cfg.cols, N = C.v.length;
+      var views = cfg.views;  // [{id, label, rowLabel, rowCol: 'loc'|'age'|'group', splitBy: 'age'|'loc', data: dict.view value}]
+      var st = { view: views[0].id, source: null, age: null, loc: null, a: null, b: null };
+      function distinct(rows, col) {
+        var seen = {}, out = [];
+        rows.forEach(function (i) { var k = C[col][i]; if (!seen[k]) { seen[k] = 1; out.push(k); } });
+        return out;
+      }
+      function viewIdx() { return D.view.indexOf(vdef().data); }
+      function rowsFor(extra) {
+        var vi = viewIdx(), out = [];
+        for (var i = 0; i < N; i++) {
+          if (C.view[i] !== vi || C.v[i] === null) continue;
+          if (extra.source !== undefined && C.source[i] !== extra.source) continue;
+          if (extra.age !== undefined && C.age[i] !== extra.age) continue;
+          if (extra.loc !== undefined && C.loc[i] !== extra.loc) continue;
+          out.push(i);
+        }
+        return out;
+      }
+      function vdef() { return views.filter(function (v) { return v.id === st.view; })[0]; }
+      function lbl(col, k) { return D[col][k]; }
+      function opts(col, ks, sel, sorter) {
+        var arr = ks.slice();
+        if (sorter) arr.sort(sorter);
+        return arr.map(function (k) { return '<option value="' + k + '"' + (k === sel ? ' selected' : '') + '>' + esc(lbl(col, k)) + '</option>'; }).join('');
+      }
+      // Re-derive the dropdown options that depend on the others; keep selections when still valid.
+      function sync() {
+        var v = vdef();
+        var srcs = distinct(rowsFor({}), 'source');
+        if (srcs.indexOf(st.source) < 0) st.source = srcs[0];
+        var base = rowsFor({ source: st.source });
+        st.ageOpts = distinct(base, 'age'); st.locOpts = distinct(base, 'loc');
+        if (st.ageOpts.indexOf(st.age) < 0) st.age = st.ageOpts[0];
+        if (st.locOpts.indexOf(st.loc) < 0) {
+          var us = st.locOpts.filter(function (k) { return D.loc[k] === 'United States'; });
+          st.loc = us.length ? us[0] : st.locOpts[0];
+        }
+        var f = { source: st.source };
+        if (v.splitBy === 'age') f.age = st.age; else if (v.splitBy === 'loc') f.loc = st.loc;
+        st.rows = rowsFor(f);
+        st.seasonOpts = distinct(st.rows, 'season');
+        st.seasonOpts.sort(function (x, y) { return D.season[x] < D.season[y] ? -1 : 1; });
+        if (st.seasonOpts.indexOf(st.b) < 0) st.b = st.seasonOpts[st.seasonOpts.length - 1];
+        if (st.seasonOpts.indexOf(st.a) < 0 || st.a === st.b) st.a = st.seasonOpts.length > 1 ? st.seasonOpts[st.seasonOpts.length - 2] : st.b;
+      }
+      function controls() {
+        var v = vdef(), h = '<div class="ph-controls">';
+        h += '<span class="ph-control">Compare across:<select id="' + root + '-view">' + views.map(function (x) {
+          return '<option value="' + x.id + '"' + (x.id === st.view ? ' selected' : '') + '>' + esc(x.label) + '</option>'; }).join('') + '</select></span>';
+        var srcs = distinct(rowsFor({}), 'source');
+        h += '<span class="ph-control">Source:<select id="' + root + '-source">' + opts('source', srcs, st.source) + '</select></span>';
+        if (v.splitBy === 'age') h += '<span class="ph-control">Age group:<select id="' + root + '-age">' + opts('age', st.ageOpts, st.age) + '</select></span>';
+        if (v.splitBy === 'loc') h += '<span class="ph-control">Location:<select id="' + root + '-loc">' + opts('loc', st.locOpts, st.loc, function (x, y) { return D.loc[x] === 'United States' ? -1 : D.loc[y] === 'United States' ? 1 : (D.loc[x] < D.loc[y] ? -1 : 1); }) + '</select></span>';
+        h += '<span class="ph-control">From season:<select id="' + root + '-a">' + opts('season', st.seasonOpts, st.a) + '</select></span>';
+        h += '<span class="ph-control">To season:<select id="' + root + '-b">' + opts('season', st.seasonOpts, st.b) + '</select></span></div>';
+        return h;
+      }
+      function draw() {
+        var v = vdef(), rows = {}, order = [];
+        st.rows.forEach(function (i) {
+          var cat = D[v.rowCol][C[v.rowCol][i]];
+          if (v.rowCol === 'loc' && cat === 'United States') return;
+          if (!rows[cat]) { rows[cat] = {}; order.push(cat); }
+          if (C.season[i] === st.a) rows[cat].a = C.v[i];
+          if (C.season[i] === st.b) rows[cat].b = C.v[i];
+        });
+        var cats = order.filter(function (c) { return rows[c].a !== undefined && rows[c].b !== undefined; });
+        cats.sort(function (x, y) { return rows[y].b - rows[x].b; });
+        var A = lbl('season', st.a), B = lbl('season', st.b);
+        var lx = [], ly = [];
+        cats.forEach(function (c) { lx.push(rows[c].a, rows[c].b, null); ly.push(c, c, null); });
+        var line = { type: 'scatter', mode: 'lines', x: lx, y: ly, hoverinfo: 'skip', line: { color: '#b8c4d6', width: 3 }, showlegend: false };
+        function dots(key, name, color, fill) {
+          return { type: 'scatter', mode: 'markers', name: name, x: cats.map(function (c) { return rows[c][key]; }), y: cats,
+                   marker: { size: 10, color: fill ? color : 'white', line: { color: color, width: 2 } },
+                   hovertemplate: '<b>%{y}</b><br>' + esc(name) + ': %{x:.1f}%<extra></extra>' };
+        }
+        var layout = {
+          margin: { t: 30, b: 50, l: 200, r: 20 }, paper_bgcolor: 'white', plot_bgcolor: 'white',
+          font: { family: 'Rubik, sans-serif', color: '#00356b', size: 11 }, hovermode: 'closest',
+          // Dots, not bars, so the axis need not start at zero; zooming to the
+          // data range makes season-to-season changes readable.
+          xaxis: { title: 'Percent vaccinated (%)', gridcolor: '#e5e5e5', griddash: 'dash', zeroline: false },
+          yaxis: { type: 'category', categoryorder: 'array', categoryarray: cats.slice().reverse(), automargin: true, tickfont: { size: 10 } },
+          legend: { orientation: 'h', x: 0.01, y: 1.08, yanchor: 'bottom' }
+        };
+        var diffs = cats.map(function (c) { return rows[c].b - rows[c].a; }).sort(function (x, y) { return x - y; });
+        var med = diffs.length ? (diffs[Math.floor((diffs.length - 1) / 2)] + diffs[Math.ceil((diffs.length - 1) / 2)]) / 2 : null;
+        var up = diffs.filter(function (d) { return d > 0; }).length;
+        el(root + '-stat').innerHTML = diffs.length
+          ? 'Median change <span class="stat-num">' + (med >= 0 ? '+' : '') + med.toFixed(1) + '</span> percentage points; coverage rose in ' + up + ' of ' + diffs.length + ' ' + esc(v.rowLabel.toLowerCase()) + ' groups.'
+          : 'No rows have data in both seasons. Choose different seasons.';
+        var d = el(root + '-chart');
+        d.style.height = Math.max(320, cats.length * 20 + 110) + 'px';
+        Plotly.react(d, [line, dots('a', A, '#6da7ec', false), dots('b', B, '#184f95', true)], layout, { displayModeBar: false, responsive: true });
+      }
+      function build() {
+        sync();
+        wrap.innerHTML = controls() + '<p class="ph-chart-title">' + esc(cfg.title || '') + '</p>' +
+          '<p class="ph-stat-line" id="' + root + '-stat"></p><div id="' + root + '-chart" style="width:100%;"></div>';
+        function on(id, fn) { el(root + '-' + id).addEventListener('change', function (e) { fn(e.target.value); }); }
+        on('view', function (x) { st.view = x; st.source = null; st.age = null; st.loc = null; st.a = null; st.b = null; build(); });
+        on('source', function (x) { st.source = +x; build(); });
+        if (el(root + '-age')) on('age', function (x) { st.age = +x; build(); });
+        if (el(root + '-loc')) on('loc', function (x) { st.loc = +x; build(); });
+        on('a', function (x) { st.a = +x; build(); });
+        on('b', function (x) { st.b = +x; build(); });
+        draw();
+      }
+      build();
+    });
+  }
+
+  return { renderLineChart: renderLineChart, renderDumbbell: renderDumbbell, renderChoropleth: renderChoropleth, renderBarGrid: renderBarGrid, colorFor: colorFor, dashFor: dashFor, fmtNum: fmtNum };
+})();
+</script>
+```
+
+
+::: {.panel-tabset}
+
+## Overview
+
+```{r ov-setup}
+#| include: false
+# Location for the Overview: two-digit state FIPS from the `location` parameter
+# ("00" = United States). Accepts 6 or "06".
+loc <- sprintf("%02d", as.integer(params$location))
+loc_name <- if (loc == "00") "the United States" else unname(fips2name[loc])
+if (is.na(loc_name)) stop("Unknown location parameter: ", params$location, ". Use a two-digit state FIPS code or 00.")
+loc_label <- if (loc == "00") "United States" else loc_name
+
+# Surveillance sources shown in the Overview's over-time chart and in the Flu activity
+# tab's map and beeswarm (defined here because the Overview comes first).
+src_units <- tribble(
+  ~source,            ~label,                         ~unit,                 ~dec, ~sub,
+  "CDC ILINet",       "CDC ILINet (outpatient visits)", "% of visits",         1, "Weighted % of outpatient visits for influenza-like illness",
+  "CDC NSSP",         "CDC NSSP (ED visits)",         "% of ED visits",      1, "% of emergency department visits with a flu diagnosis",
+  "Epic Cosmos, ED",  "Epic Cosmos (ED visits)",      "% of ED visits",      1, "% of emergency department encounters with flu, all ages",
+  "CDC NWSS",         "CDC NWSS (wastewater)",        "viral activity",      1, "Influenza A wastewater viral activity",
+  "CDC NHSN",         "CDC NHSN (hospital admissions)", "per 100,000",        1, "Weekly flu hospital admissions per 100,000 population",
+  "CDC RespNET",      "CDC RESP-NET (hospitalizations)", "per 100,000",      1, "Flu-associated hospitalization rate, participating states only"
+)
+
+nat <-function(df, src) df %>% filter(geography_fips == loc, source == src) %>% select(date, value)
+nat_hosp <- function(m) flu_hosp %>% filter(geography_fips == loc, measure == m) %>% select(date, value)
+
+cards <- list(
+  ov_card("ED visits for flu (CDC NSSP)", nat(flu_overall, "CDC NSSP"), "% of ED visits", 2),
+  ov_card("Hospital admissions for flu (CDC NHSN)", nat_hosp("nhsn_adm_rate_flu"), "per 100,000", 2),
+  ov_card("Patients in hospital with flu (CDC NHSN)", nat_hosp("nhsn_hosp_pats_flu"), "patients", 0),
+  ov_card("Patients in ICU with flu (CDC NHSN)", nat_hosp("nhsn_icu_pats_flu"), "patients", 0),
+  ov_card("Outpatient flu-like illness (CDC ILINet)", nat(flu_overall, "CDC ILINet"), "% of visits", 2),
+  ov_card("Flu in wastewater (CDC NWSS)", nat(flu_overall, "CDC NWSS"), "viral activity", 2),
+  ov_card("Flu hospitalization rate (CDC RESP-NET)", nat(flu_overall, "CDC RespNET"), "per 100,000", 2),
+  ov_card("ED visits for flu (Epic Cosmos)", nat(flu_overall, "Epic Cosmos, ED"), "% of ED visits", 2,
+          foot = "Epic data arrive in batches, so this lags the others.", date_label = "Refreshed through"),
+  ov_card("Illness signal (Kinsa thermometers)", nat(flu_overall, "Kinsa"), "illness signal", 2)
+)
+cards <- Filter(Negate(is.null), cards)
+if (!length(cards)) stop("No overview indicators have data for location ", loc)
+dirs <- vapply(cards, `[[`, character(1), "dir")
+
+# Rt: latest estimate per state (CDC publishes state estimates only).
+rt_state <- flu_rtm %>% filter(measure == "cdc_rt_flu", geography_fips != "00") %>%
+  group_by(geography_fips) %>% filter(date == max(date)) %>% ungroup()
+rt_date <- max(rt_state$date)
+rt_state <- rt_state %>% filter(date >= rt_date - 14)
+```
+
+```{r ov-headline}
+#| results: asis
+# Headline: "X out of Y indicators are Z", where Z is the most common direction
+# (ties go to rising, then steady, then falling).
+dir_counts <- c(rising = sum(dirs == "rising"), steady = sum(dirs == "steady"), falling = sum(dirs == "falling"))
+top_dir <- names(dir_counts)[which.max(dir_counts)]
+week_txt <- ov_date(max(vapply(cards, function(k) max(as.Date(k$series$dates)), numeric(1))) %>% as.Date(origin = "1970-01-01"))
+
+rt_txt <- if (loc == "00") {
+  sprintf(" CDC&rsquo;s state models estimate flu is growing (Rt above 1) in <b>%d of %d</b> states as of %s.",
+          sum(rt_state$value > 1), nrow(rt_state), ov_date(rt_date))
+} else if (any(rt_state$geography_fips == loc)) {
+  rv <- rt_state$value[rt_state$geography_fips == loc][1]
+  sprintf(" CDC&rsquo;s model estimates flu is %s in %s (Rt %.2f) as of %s.",
+          if (rv > 1) "growing" else "shrinking", loc_label, rv, ov_date(rt_date))
+} else ""
+
+cat(sprintf(
+  '<p class="ov-headline"><b>%s:</b> <span style="font-size:1.35rem;font-weight:600;"><b>%d out of %d</b> indicators are <b>%s</b></span> (latest two weeks vs the two before; most sources through the week ending %s). %d rising, %d steady, %d falling.%s</p>\n',
+  loc_label, dir_counts[[top_dir]], length(dirs), top_dir, week_txt,
+  dir_counts[["rising"]], dir_counts[["steady"]], dir_counts[["falling"]], rt_txt))
+
+cat('<div class="ov-links"><span class="ov-links-lead">Explore the data further:</span>',
+    '<a href="#" data-goto-tab="Flu activity">Flu activity</a>',
+    '<a href="#" data-goto-tab="Vaccinations">Vaccination coverage</a>',
+    '<a href="#" data-goto-tab="Data sources">Where the data come from</a>',
+    '<a href="#ov-timeseries">Time series</a></div>\n')
+```
+
+```{=html}
+<script>
+document.addEventListener('click', function (e) {
+  var a = e.target.closest('[data-goto-tab]');
+  if (!a) return;
+  e.preventDefault();
+  var want = a.getAttribute('data-goto-tab');
+  var tabs = document.querySelectorAll('.panel-tabset > .nav-tabs .nav-link');
+  for (var i = 0; i < tabs.length; i++) {
+    if (tabs[i].textContent.trim().indexOf(want) === 0) { tabs[i].click(); window.scrollTo({ top: 0, behavior: 'smooth' }); return; }
+  }
+});
+</script>
+```
+
+### Flu activity over time {#ov-timeseries}
+
+```{r ov-timeseries}
+#| results: asis
+act_ts <- flu_overall %>% filter(source %in% src_units$source | source == "Kinsa") %>% mutate(age = "Overall")
+act_src_order <- c(src_units$source, "Kinsa")
+act_src_order <- act_src_order[act_src_order %in% unique(act_ts$source)]
+act_src_label <- c(setNames(src_units$label, src_units$source), "Kinsa" = "Kinsa (thermometers)")
+
+act_cmp <- list(
+  label = "Compare by", default = "source", hidden = TRUE,
+  groups = list(
+    source = list(fixed = list(age = "Overall"), seriesOrder = I(act_src_order),
+                  seriesMeta = lapply(act_src_label[act_src_order], function(l) list(label = l)))))
+
+emit_chart("act-ts", "LineChart", list(
+  title = "", height = 480, xTitle = "Week ending", decimals = 1,
+  unitFilterKey = "display",
+  yTitleMap = list(scaled = "Scaled 0-100 within each series", smooth = "Native units (differ by source; hover for unit)",
+                   raw = "Native units (differ by source; hover for unit)"),
+  yUnitMap = list(scaled = "", smooth = "", raw = ""),
+  seriesUnits = as.list(c(setNames(src_units$unit, src_units$source), "Kinsa" = "illness signal")),
+  filters = list(
+    list(key = "geography", label = "Location", options = geo_options(act_ts$geography),
+         default = if (loc == "00") "United States" else loc_label),
+    list(key = "display", label = "Units", options = display_options, default = "scaled")
+  ),
+  compareBy = act_cmp,
+  lines = build_display_lines(act_ts, c("geography", "source", "age"), "source")
+), "Weekly flu activity from each surveillance system (each line is one system). Sources use different units, so the default view rescales every series to 0-100 over its own history; switch <b>Units</b> to see native units. Click legend entries to hide or show a line. Kinsa is national only and RESP-NET covers only participating states. Epic Cosmos points flagged as suppressed small cells (<10) are imputed as 5.")
+```
+
+### Where flu stands now
+
+```{r ov-list}
+#| results: asis
+cat('<div class="ov-list">\n', paste(vapply(cards, `[[`, character(1), "html"), collapse = "\n"), '\n</div>\n')
+cat(source_links_html(c("nssp", "nhsn", "ilinet", "nwss", "respnet", "epic", "kinsa", "rt")))
+```
+
+<p class="source-note">Each row covers the location named in the headline (national unless the page was rendered for a state; sources with no data for that location are omitted). The percent of the past-year peak is colored by level: red at 67% or more, amber from 34% to 66%, blue below 34%. The change vs the prior week is shown in plain text. The headline counts an indicator as rising if the latest two weeks are more than 10% above the two before, falling if more than 10% below, and steady otherwise. The line shows the past 52 weeks up to today; the dashed vertical line marks January 1 and the dot marks the latest data, so a gap to the right edge means that source is lagging. The date at right shows how many days old that latest data is. &ldquo;Past-year peak&rdquo; is the highest weekly value for that indicator over its latest 52 weeks of data, so &ldquo;40% of past-year peak&rdquo; means the latest week is 40% as high as the busiest week of the past year. Sources report on different schedules, so the date is shown on each row.</p>
+
+```{r ov-fresh}
+#| results: asis
+lat <- function(df, src) max(df$date[df$source == src])
+fresh <- tibble::tribble(
+  ~name, ~date, ~lag,
+  "CDC NSSP emergency department visits", lat(flu_overall, "CDC NSSP"), source_caveats$nssp$lag,
+  "CDC NHSN hospital admissions", max(flu_hosp$date[flu_hosp$measure == "nhsn_adm_rate_flu"]), source_caveats$nhsn$lag,
+  "CDC ILINet outpatient visits", lat(flu_overall, "CDC ILINet"), source_caveats$ilinet$lag,
+  "CDC NWSS wastewater", lat(flu_overall, "CDC NWSS"), source_caveats$nwss$lag,
+  "CDC RESP-NET hospitalizations", lat(flu_overall, "CDC RespNET"), source_caveats$respnet$lag,
+  "Epic Cosmos ED visits", lat(flu_overall, "Epic Cosmos, ED"), "Usually 3 to 5 weeks",
+  "Kinsa illness signal", lat(flu_overall, "Kinsa"), source_caveats$kinsa$lag,
+  "CDC Rt, states", rt_date, source_caveats$rt$lag
+)
+cat('<details class="chart-info"><summary>Data recency</summary>\n<table class="ov-table"><tr><th>Source</th><th>Latest data</th><th>Typical lag</th></tr>\n')
+for (i in seq_len(nrow(fresh))) cat(sprintf('<tr><td>%s</td><td>%s</td><td>%s</td></tr>\n',
+  fresh$name[i], ov_date(fresh$date[i]), sub("\\. .*$", "", fresh$lag[i])))
+cat('</table></details>\n')
+```
+
+## Data sources
+
+```{r ds-setup}
+#| include: false
+# Built from the reporter workbook at render time, so edits to the workbook
+# flow into the page on the next render. Sheet and column names must match.
+ds_file <- "PopHIVE_flu_data_sources_2026-11-6.xlsx"
+ds_about <- readxl::read_excel(ds_file, sheet = "How to read this table", col_names = FALSE, col_types = "text")
+ds <- readxl::read_excel(ds_file, sheet = "Flu data sources", col_types = "text")
+# NNDSS is not used anywhere in this dashboard, so it is not listed here either.
+ds <- ds[!grepl("NNDSS", ds$Source), ]
+ds_geo <- readxl::read_excel(ds_file, sheet = "Geospatial data", col_names = FALSE, col_types = "text", skip = 2)
+names(ds_geo) <- c("source", "measures", "geography")
+ds_geo <- ds_geo[!is.na(ds_geo$source) & ds_geo$source != "Data source", ]
+
+about_val <- function(key) { v <- ds_about[[2]][match(key, ds_about[[1]])]; if (is.na(v)) "" else v }
+h <- function(x) { x <- ifelse(is.na(x), "", x); x <- gsub("&", "&amp;", x, fixed = TRUE); x <- gsub("<", "&lt;", x, fixed = TRUE); gsub(">", "&gt;", x, fixed = TRUE) }
+# Escape, then turn bare URLs into links (trailing punctuation stays outside the link).
+linkify <- function(x) gsub("(https?://[^ )\"']*[^ )\"'.,;:])", '<a href="\\1" target="_blank" rel="noopener">\\1</a>', h(x), perl = TRUE)
+first_sentence <- function(x) sub("^(.*?\\.)( .*)?$", "\\1", x, perl = TRUE)
+slug <- function(x) gsub("(^-|-$)", "", gsub("[^a-z0-9]+", "-", tolower(x)))
+
+ds <- ds %>% mutate(
+  # Ids come from the repo folder so chart "Sources:" links (source_card_id in
+  # _flu_dashboard_utils.R) keep working if a source is renamed in the workbook.
+  id = ifelse(is.na(`PopHIVE folder`), paste0("src-", slug(sub(" \\(.*$", "", Source))), source_card_id(`PopHIVE folder`)),
+  cat_id = slug(Category),
+  has_nat = grepl("national", Geography, ignore.case = TRUE),
+  has_state = grepl("state", Geography, ignore.case = TRUE),
+  has_cty = grepl("county", Geography, ignore.case = TRUE),
+  freq_short = sub(" \\(.*$", "", `Time scale and update frequency`),
+  lag_short = first_sentence(`Typical lag and revisions`),
+  ages_short = ifelse(is.na(`Age groups`) | grepl("^None", `Age groups`), "No", "Yes"),
+  folder_url = paste0("https://github.com/PopHIVE/Ingest/tree/main/", `PopHIVE folder`))
+ds_cats <- unique(ds$Category)
+# Keep each category's sources together (in order of first appearance in the
+# sheet) so the table and the detail sections list sources in the same order.
+ds <- ds %>% arrange(match(Category, ds_cats))
+```
+
+<p class="intro">Every chart in this dashboard draws on the sources below. Use this tab to pick the right source for a story: what each one actually measures, who it covers, how fresh it is, and what to say when you cite it. Most sources are <b>proxies</b> for flu (visits, admissions, sewage, surveys), not counts of infections.</p>
+
+```{r ds-overview}
+#| results: asis
+yes <- '<span class="ds-yes" aria-label="yes">&#10003;</span>'
+no  <- '<span class="ds-no" aria-label="no">&ndash;</span>'
+
+cat('<div class="ds-filter" id="ds-filter" role="group" aria-label="Filter by category">',
+    '<span class="ds-filter-lead">Show:</span>',
+    '<button type="button" class="active" data-cat="all">All sources</button>',
+    paste(sprintf('<button type="button" data-cat="%s">%s</button>', slug(ds_cats), h(ds_cats)), collapse = ""),
+    '</div>\n', sep = "")
+
+cat('<h3>At a glance</h3>\n<p class="source-note">One row per source, grouped by category. Click a category to jump to its section below, or a source name for its details, caveats and citation wording. Typical lag is how long after the event the data usually appear.</p>\n')
+cat('<div class="ds-table-wrap"><table class="ds-table"><thead><tr>',
+    '<th>Category</th><th>Source</th><th>What it measures</th><th class="c">National</th><th class="c">State</th><th class="c">County</th>',
+    '<th class="c">By age</th><th>How often</th><th>Typical lag</th></tr></thead><tbody>\n', sep = "")
+for (i in seq_len(nrow(ds))) {
+  r <- ds[i, ]
+  first_in_cat <- i == 1 || ds$Category[i - 1] != r$Category
+  cat_cell <- if (first_in_cat) {
+    sprintf('<td class="ds-cat-cell" rowspan="%d"><a href="#cat-%s" class="ds-jump">%s</a></td>',
+            sum(ds$Category == r$Category), r$cat_id, h(r$Category))
+  } else ""
+  cat(sprintf('<tr data-cat="%s"%s>%s<td class="ds-src"><a href="#%s" class="ds-jump">%s</a></td><td class="ds-meas">%s</td><td class="c">%s</td><td class="c">%s</td><td class="c">%s</td><td class="c">%s</td><td>%s</td><td>%s</td></tr>\n',
+    r$cat_id, if (first_in_cat) ' class="ds-cat-first"' else "", cat_cell, r$id, h(r$Source), h(r$`What it measures`),
+    if (r$has_nat) yes else no, if (r$has_state) yes else no, if (r$has_cty) yes else no,
+    if (r$ages_short == "Yes") yes else no, h(r$freq_short), h(r$lag_short)))
+}
+cat('</tbody></table></div>\n')
+cat('<p class="source-note">&#10003; = available in PopHIVE for flu. &ldquo;State&rdquo; includes sources that cover only participating states (RESP-NET). See each source below for the exact age groups and other breakdowns.</p>\n')
+```
+
+### Source details
+
+```{r ds-cards}
+#| results: asis
+fact <- function(label, val) if (is.na(val) || !nzchar(val)) "" else sprintf('<div class="ds-fact"><dt>%s</dt><dd>%s</dd></div>', label, linkify(val))
+for (cg in ds_cats) {
+  sub_ds <- ds[ds$Category == cg, ]
+  cat(sprintf('<section class="ds-group" data-cat="%s" id="cat-%s"><h4 class="ds-group-title">%s <span class="ds-group-n">%d source%s</span></h4><div class="ds-cards">\n',
+              slug(cg), slug(cg), h(cg), nrow(sub_ds), if (nrow(sub_ds) == 1) "" else "s"))
+  for (i in seq_len(nrow(sub_ds))) {
+    r <- sub_ds[i, ]
+    cat(sprintf(paste0(
+      '<article class="ds-card" id="%s">',
+      '<h5>%s</h5>',
+      '<p class="ds-what">%s</p>',
+      '<p class="ds-who"><b>Who and how:</b> %s</p>',
+      '<dl class="ds-facts">%s%s%s%s%s</dl>',
+      '<div class="ds-caveat"><b>Caveats:</b> %s</div>',
+      '<details class="ds-more"><summary>Missing data, citation and links</summary>',
+      '<dl class="ds-facts ds-facts-1">%s%s</dl>',
+      '<p class="ds-links"><a href="%s" target="_blank" rel="noopener">Publisher</a><a href="%s" target="_blank" rel="noopener">Data dictionary</a><a href="%s" target="_blank" rel="noopener">Download (GitHub)</a></p>',
+      '</details></article>\n'),
+      r$id, h(r$Source), linkify(r$`What it measures`), linkify(r$`Who it covers and how it is collected`),
+      fact("Geography", r$Geography), fact("Age groups", r$`Age groups`), fact("Other breakdowns", r$`Other breakdowns`),
+      fact("How often", r$`Time scale and update frequency`), fact("Typical lag and revisions", r$`Typical lag and revisions`),
+      linkify(r$`Key caveats for reporting`),
+      fact("How missing data is flagged", r$`How missing data is flagged`), fact("Attribution / reuse", r$`Attribution / reuse`),
+      h(r$`Publisher link`), h(r$`PopHIVE data dictionary`), h(r$folder_url)))
+  }
+  cat('</div></section>\n')
+}
+```
+
+### Other data you can pair with flu
+
+```{r ds-geo}
+#| results: asis
+cat('<p class="source-note">Background data PopHIVE also holds for places, useful for context (for example, comparing flu or vaccination with income, insurance or rurality). See the <a href="https://pophive.org/data-catalog" target="_blank" rel="noopener">PopHIVE data catalog</a> for details.</p>\n')
+cat('<div class="ds-table-wrap"><table class="ds-table ds-table-geo"><thead><tr><th>Data source</th><th>What it measures</th><th>Geography</th></tr></thead><tbody>\n')
+for (i in seq_len(nrow(ds_geo))) cat(sprintf('<tr><td><b>%s</b></td><td>%s</td><td>%s</td></tr>\n', h(ds_geo$source[i]), h(ds_geo$measures[i]), h(ds_geo$geography[i])))
+cat('</tbody></table></div>\n')
+```
+
+```{r ds-about}
+#| results: asis
+col_rows <- which(ds_about[[1]] == "Column definitions")
+col_defs <- ds_about[(col_rows + 1):nrow(ds_about), ]
+col_defs <- col_defs[!is.na(col_defs[[1]]) & !is.na(col_defs[[2]]), ]
+cat('<details class="glossary"><summary>About these sources: refresh schedule, downloads and field definitions</summary><dl>\n')
+# NNDSS is not in this dashboard, so drop it from the workbook's refresh sentence.
+refresh_txt <- gsub("Kinsa and NNDSS", "Kinsa", about_val("How often PopHIVE refreshes"), fixed = TRUE)
+cat(sprintf('<dt>How often PopHIVE refreshes</dt><dd>%s</dd>\n', linkify(refresh_txt)))
+cat(sprintf('<dt>Latest data in each source</dt><dd>%s</dd>\n', linkify(about_val("Snapshot date"))))
+cat(sprintf('<dt>Data dictionary</dt><dd>%s</dd>\n', linkify(about_val("Data dictionary"))))
+cat(sprintf('<dt>Download</dt><dd>%s</dd>\n', linkify(about_val("Download"))))
+for (i in seq_len(nrow(col_defs))) cat(sprintf('<dt>%s</dt><dd>%s</dd>\n', h(col_defs[[1]][i]), linkify(col_defs[[2]][i])))
+cat('</dl></details>\n')
+```
+
+```{=html}
+<script>
+(function () {
+  var bar = document.getElementById('ds-filter');
+  if (!bar) return;
+  function apply(cat) {
+    bar.querySelectorAll('button').forEach(function (b) { b.classList.toggle('active', b.getAttribute('data-cat') === cat); });
+    document.querySelectorAll('.ds-table tbody tr[data-cat], .ds-group[data-cat]').forEach(function (n) {
+      n.style.display = (cat === 'all' || n.getAttribute('data-cat') === cat) ? '' : 'none';
+    });
+  }
+  bar.addEventListener('click', function (e) { var b = e.target.closest('button'); if (b) apply(b.getAttribute('data-cat')); });
+  // Jump links: if the target card is filtered out, show everything first, then flash the card.
+  document.addEventListener('click', function (e) {
+    var a = e.target.closest('a.ds-jump'); if (!a) return;
+    var card = document.querySelector(a.getAttribute('href')); if (!card) return;
+    e.preventDefault();
+    if (card.closest('.ds-group').style.display === 'none') apply('all');
+    card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    card.classList.remove('ds-flash'); void card.offsetWidth; card.classList.add('ds-flash');
+  });
+
+  // Chart "Sources:" links: open the Data sources tab at that source's card,
+  // and offer a button that returns to the chart the reader came from.
+  var back = document.createElement('button');
+  back.type = 'button'; back.className = 'ds-back'; back.textContent = '← Back to chart';
+  document.body.appendChild(back);
+  var ret = null;
+  function tabLink(name) {
+    return [].slice.call(document.querySelectorAll('.panel-tabset > .nav-tabs .nav-link'))
+      .filter(function (t) { return t.textContent.trim().indexOf(name) === 0; })[0];
+  }
+  document.addEventListener('click', function (e) {
+    var a = e.target.closest('a.ds-src-link'); if (!a) return;
+    e.preventDefault();
+    ret = { tab: document.querySelector('.panel-tabset > .nav-tabs .nav-link.active'), y: window.scrollY };
+    var t = tabLink('Data sources'); if (t) t.click();
+    apply('all');
+    setTimeout(function () {
+      var card = document.querySelector(a.getAttribute('href'));
+      if (card) {
+        card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        card.classList.remove('ds-flash'); void card.offsetWidth; card.classList.add('ds-flash');
+      }
+      back.style.display = 'block';
+    }, 120);
+  });
+  back.addEventListener('click', function () {
+    back.style.display = 'none';
+    if (!ret) return;
+    var y = ret.y, tab = ret.tab; ret = null;  // read first: the tab click below fires shown.bs.tab
+    if (tab) tab.click();
+    setTimeout(function () { window.scrollTo({ top: y, behavior: 'smooth' }); }, 120);
+  });
+  // Hide the back button once the reader moves to another tab on their own.
+  document.addEventListener('shown.bs.tab', function (e) {
+    if (e.target !== tabLink('Data sources')) { back.style.display = 'none'; ret = null; }
+  });
+})();
+</script>
+```
+
+## Flu activity
+
+### Flu activity by state
+
+```{r act-map}
+#| results: asis
+act_state <-flu_overall %>%
+  filter(geography_fips != "00", source %in% src_units$source) %>%
+  mutate(loc = fips2abbr[geography_fips], t = chr_date(date),
+         note = if_else(suppressed_flag == 1, " (suppressed - imputed)", ""))
+
+# "Overall" first for every source, then that source's age groups (only NHSN and
+# Epic Cosmos publish age-specific state data); the dropdowns are Source -> Age group.
+# RESP-NET covers participating states only, so it is left off the map and beeswarm
+# (it stays in the over-time chart and the overview).
+map_units <- src_units %>% filter(source != "CDC RespNET")
+act_map_measures <- lapply(seq_len(nrow(map_units)), function(i) {
+  u <- map_units[i, ]
+  d <- act_state %>% filter(source == u$source) %>% select(loc, t, value, note)
+  e <- build_measure_entry(d, id = paste(u$source, "Overall", sep = "|"), label = "Overall", level = "state",
+                           unit = u$unit, decimals = u$dec, sub = u$sub, tags = list(source = u$source))
+  e$title <- paste0(u$label, ", all ages")
+  e
+})
+
+age_state <- flu_age %>%
+  filter(geography_fips != "00", age != "Total") %>%
+  mutate(loc = fips2abbr[geography_fips], t = chr_date(date),
+         note = if_else(suppressed_flag == 1, " (suppressed - imputed)", ""))
+age_units <- c("CDC NHSN" = "admissions per 100,000", "Epic Cosmos, ED" = "% of ED visits")
+age_combos <- age_state %>% distinct(source, age) %>% arrange(source, match(age, age_sort(age)))
+age_map_measures <- lapply(seq_len(nrow(age_combos)), function(i) {
+  s <- age_combos$source[i]; a <- age_combos$age[i]
+  d <- age_state %>% filter(source == s, age == a) %>% select(loc, t, value, note)
+  e <- build_measure_entry(d, id = paste(s, a, sep = "|"), label = a, level = "state",
+                           unit = age_units[[s]], decimals = 1,
+                           sub = paste0(s, ", age ", a), tags = list(source = s))
+  e$title <- paste0(s, ", age ", a)
+  e
+})
+act_map_measures <- c(act_map_measures, age_map_measures)
+
+cty <- flu_county %>%
+  transmute(loc = geography_fips, t = chr_date(date), value = value,
+            note = if_else(is_state_estimate == 1, " (state-level estimate)", ""))
+act_map_measures <- c(act_map_measures, list(
+  build_measure_entry(cty, id = "CDC NSSP|county", label = "CDC NSSP (ED visits)", level = "county",
+                      unit = "% of ED visits", decimals = 1,
+                      sub = "% of emergency department visits with a flu diagnosis, CDC NSSP, by county",
+                      tags = list(source = "CDC NSSP"))))
+
+# Hospital bed occupancy (CDC NHSN) and the NCHS death rate, moved here from the former
+# Hospitalizations & deaths tab. Rates and percentages only; raw counts track state size.
+# NNDSS (pediatric deaths, novel influenza A) is deliberately left out of this dashboard.
+hosp_label[["nhsn_pct_icu_beds_flu"]]  <- "% of ICU beds occupied by patients with flu"
+hosp_label[["nhsn_pct_inpt_beds_flu"]] <- "% of inpatient beds occupied by patients with flu"
+hosp_state <- flu_hosp %>% filter(geography_level == "State") %>%
+  mutate(loc = fips2abbr[geography_fips], t = chr_date(date))
+bed_ids <- c("nhsn_pct_icu_beds_flu", "nhsn_pct_inpt_beds_flu")
+death_ids <- "rate_influenza_and_pneumonia"
+death_state <- flu_rtm %>% filter(measure %in% death_ids) %>%
+  mutate(loc = fips2abbr[geography_fips], t = chr_date(date))
+bed_map_measures <- lapply(bed_ids, function(m) {
+  d <- hosp_state %>% filter(measure == m) %>% select(loc, t, value)
+  build_measure_entry(d, id = m, label = hosp_label[[m]], level = "state", unit = hosp_unit[[m]], decimals = 1,
+                      sub = "CDC NHSN hospital reporting", tags = list(source = "CDC NHSN beds"))
+})
+death_map_measures <- lapply(death_ids, function(m) {
+  d <- death_state %>% filter(measure == m) %>% select(loc, t, value)
+  build_measure_entry(d, id = m, label = rtm_label[[m]], level = "state", unit = rtm_unit[[m]], decimals = 1,
+                      sub = "NCHS quarterly rate; influenza and pneumonia combined", tags = list(source = "NCHS deaths"))
+})
+act_map_measures <- c(act_map_measures, bed_map_measures, death_map_measures)
+
+emit_chart("act-map", "Choropleth", list(
+  measureLabel = "Age group or measure", height = 500, defaultMeasure = "CDC NSSP|Overall", levelToggle = TRUE,
+  stateOptions = lapply(sort(unique(substr(cty$loc, 1, 2))), function(f) list(value = f, label = unname(fips2name[f]))),
+  filters = list(list(key = "source", label = "Source",
+                      options = c(lapply(seq_len(nrow(map_units)), function(i) list(value = map_units$source[i], label = map_units$label[i])),
+                                  list(list(value = "CDC NHSN beds", label = "CDC NHSN (hospital bed occupancy)"),
+                                       list(value = "NCHS deaths", label = "NCHS (influenza and pneumonia deaths)"))),
+                      default = "CDC NSSP")),
+  measures = act_map_measures),
+  "Weekly influenza activity from each surveillance system, overall or by age group. Choose a <b>source</b>; CDC NHSN and Epic Cosmos also allow you to select an <b>age group</b>. Drag the slider to change the week. <b>CDC NHSN (hospital bed occupancy)</b> shows the percent of ICU beds and of inpatient beds occupied by patients with flu; <b>NCHS</b> shows the quarterly death rate for influenza and pneumonia combined, not flu alone. Grey areas indicate the source does not provide data for that geography. Use the <b>State | County</b> toggle to switch geography; county estimates are available for CDC NSSP ED visits only. Sources report in different units (NHSN is admissions per 100,000 residents, overall or within the age group; Epic Cosmos is the share of ED encounters with a flu diagnosis), so compare patterns within a source rather than colors across sources.")
+```
+
+### Flu activity over time, by age group
+
+```{r act-age-ts}
+#| results: asis
+# Only sources that publish age-specific data (RESP-NET has no age breakdown here).
+age_ts <- flu_age %>% filter(source != "CDC RespNET")
+age_srcs <- sort(unique(age_ts$source))
+
+emit_chart("act-age-ts", "LineChart", list(
+  title = "Flu activity over time, by age group", height = 480, xTitle = "Week ending", decimals = 1, views = TRUE,
+  unitFilterKey = "display",
+  yTitleMap = list(scaled = "Scaled 0-100 within each series", smooth = "Native units (differ by source; hover for unit)",
+                   raw = "Native units (differ by source; hover for unit)"),
+  yUnitMap = list(scaled = "", smooth = "", raw = ""),
+  filters = list(
+    list(key = "geography", label = "Location", options = geo_options(age_ts$geography),
+         default = if (loc == "00") "United States" else loc_label),
+    list(key = "display", label = "Units", options = display_options, default = "scaled"),
+    list(key = "source", label = "Source",
+         options = lapply(age_srcs, function(s) list(value = s, label = unname(act_src_label[s]))), default = "CDC NHSN")
+  ),
+  compareBy = by_source_compare(age_ts, "source", "age", label = "Age group", sorter = age_sort),
+  lines = build_display_lines(age_ts %>% mutate(age = as.character(age)), c("geography", "source", "age"), "age")
+), "Weekly flu activity by age group for sources that publish age-specific data. Pick a <b>source</b>; each line is one of that source's age groups. Age labels are each source's own and do not line up across sources. The default view rescales every series to 0-100 over its own history; switch <b>Units</b> to see native units. Click legend entries to hide or show a line. <b>Faceted</b> gives each line its own panel on a shared time axis; <b>Season overlay</b> draws one line per flu season (starting October) for a single series. Epic Cosmos points flagged as suppressed small cells (<10) are imputed as 5.")
+```
+
+### All measures compared across states, latest available week or period
+
+```{r act-swarm}
+#| results: asis
+# Stacked beeswarm helper, reused by the hospital and vaccination tabs. `rows` is a
+# list of rows (label, unit, decimals, when, loc, name, value, note); each row gets its
+# own x-axis, so measures with different units can share one chart.
+emit_swarm <- function(id, rows, about, src_id) {
+  nm <- toupper(gsub("-", "_", id))
+  emit_json(nm, list(rows = rows))
+  cat(sprintf('<div class="ph-card ph-swarm" id="%s"></div>\n<script>document.addEventListener(\'DOMContentLoaded\', function () { phSwarmStack(\'%s\', window.%s); });</script>\n', id, id, nm))
+  cat(source_links_html(chart_sources[[src_id]]))
+  cat(sprintf('<details class="chart-info">\n<summary>About this chart</summary>\n<p>%s</p>\n</details>\n', about))
+  cav <- caveats_html(src_id)
+  if (nzchar(cav)) cat(sprintf('<details class="chart-info chart-caveats">\n<summary>Caveats</summary>\n%s\n</details>\n', cav))
+}
+swarm_row <- function(d, label, unit, decimals, when) {
+  list(label = label, unit = unit, decimals = decimals, when = when,
+       loc = I(d$loc), name = I(unname(fips2name[d$geography_fips])), value = I(d$value),
+       note = I(if ("note" %in% names(d)) d$note else rep("", nrow(d))))
+}
+# Latest week of each source (all ages), one value per state.
+swarm_rows <- lapply(seq_len(nrow(map_units)), function(i) {
+  u <- map_units[i, ]
+  d <- act_state %>% filter(source == u$source, !is.na(value))
+  last <- max(d$date)
+  swarm_row(d %>% filter(date == last), u$label, u$unit, u$dec, paste("week of", chr_date(last)))
+})
+# Hospital bed occupancy and the NCHS death rate (latest week / period).
+hd_swarm_src <- bind_rows(
+  hosp_state %>% filter(measure %in% bed_ids, !is.na(value)) %>% select(measure, geography_fips, loc, date, value),
+  death_state %>% filter(!is.na(value)) %>% select(measure, geography_fips, loc, date, value))
+hd_swarm_rows <- lapply(c(bed_ids, death_ids), function(m) {
+  d <- hd_swarm_src %>% filter(measure == m)
+  last <- max(d$date)
+  is_death <- m %in% death_ids
+  swarm_row(d %>% filter(date == last), if (is_death) rtm_label[[m]] else hosp_label[[m]],
+            if (is_death) rtm_unit[[m]] else hosp_unit[[m]], 1, paste(if (is_death) "period of" else "week of", chr_date(last)))
+})
+swarm_rows <- c(swarm_rows, hd_swarm_rows)
+emit_swarm("act-swarm", swarm_rows,
+  "Each row is one surveillance source and each dot is one state, placed along that source&rsquo;s own number line for its latest week of data (the date is shown beside the source name). The dashed line marks the median of the states with data. Every row has its own scale and units, so compare how spread out the states are and which stand out within a row, not dot positions between rows. Sources report on different schedules, so the weeks differ by row. The NCHS death rate is for influenza and pneumonia combined. Click a state to highlight it in every row; click an empty spot to clear. Hover over a dot for the state and exact value.",
+  "act-map")
+```
+
+```{=html}
+<script>
+window.phSwarmStack = function (rootId, data) {
+  var root = document.getElementById(rootId), lastW = 0, timer = null;
+  function draw() {
+    if (!window.Plotly || !data || !root) return;
+    var width = root.clientWidth;
+    if (width < 200) return;                       // hidden tab: draw when it is revealed
+    lastW = width;
+    var PAD = 20, DOT = 20, HDR = 26, AXIS = 40, ROWGAP = 10;
+    var rows = data.rows.map(function (r) {
+      var pts = r.loc.map(function (l, i) { return { v: r.value[i], loc: l, name: r.name[i], note: r.note[i] }; })
+                     .filter(function (p) { return p.v !== null && p.v !== undefined; })
+                     .sort(function (a, b) { return a.v - b.v; });
+      var W = Math.max(width - 2 * PAD - DOT, 200);
+      var vmin = pts.length ? pts[0].v : 0, vmax = pts.length ? pts[pts.length - 1].v : 1, span = (vmax - vmin) || 1, placed = [];
+      pts.forEach(function (p) {
+        p.px = (p.v - vmin) / span * W;
+        var cands = [0];
+        placed.forEach(function (o) {
+          var dx = Math.abs(o.px - p.px);
+          if (dx < DOT) { var dy = Math.sqrt(DOT * DOT - dx * dx); cands.push(o.py + dy, o.py - dy); }
+        });
+        cands.sort(function (a, b) { return Math.abs(a) - Math.abs(b); });
+        for (var c = 0; c < cands.length; c++) {
+          var ok = placed.every(function (o) { var dx = o.px - p.px, dy = o.py - cands[c]; return dx * dx + dy * dy >= DOT * DOT - 1e-6; });
+          if (ok) { p.py = cands[c]; break; }
+        }
+        if (p.py === undefined) p.py = 0;
+        placed.push(p);
+      });
+      var s = pts.map(function (p) { return p.v; });
+      var med = s.length ? (s[Math.floor((s.length - 1) / 2)] + s[Math.ceil((s.length - 1) / 2)]) / 2 : 0;
+      var maxOff = Math.max.apply(null, pts.map(function (p) { return Math.abs(p.py); }).concat([DOT / 2]));
+      var padV = (DOT / 2) / W * span;
+      return { r: r, pts: pts, med: med, maxOff: maxOff, lo: vmin - padV, hi: vmax + padV, plotH: 2 * maxOff + DOT };
+    });
+    var H = 10;
+    rows.forEach(function (o) { o.top = H; H += HDR + o.plotH + AXIS + ROWGAP; });
+    var traces = [], shapes = [], annotations = [], layout = {
+      height: H, margin: { t: 0, b: 0, l: PAD, r: PAD }, paper_bgcolor: 'white', plot_bgcolor: 'white',
+      font: { family: 'Rubik, sans-serif', color: '#00356b', size: 11 }, showlegend: false, hovermode: 'closest'
+    };
+    rows.forEach(function (o, i) {
+      var n = i + 1, ax = n === 1 ? '' : String(n);
+      var yTop = o.top + HDR, yBot = yTop + o.plotH;
+      var dec = o.r.decimals;
+      layout['xaxis' + ax] = { domain: [0, 1], anchor: 'y' + ax, range: [o.lo, o.hi], gridcolor: '#e5e5e5', griddash: 'dash', zeroline: false };
+      layout['yaxis' + ax] = { domain: [1 - yBot / H, 1 - yTop / H], anchor: 'x' + ax, visible: false, fixedrange: true, range: [-(o.maxOff + DOT / 2), o.maxOff + DOT / 2] };
+      traces.push({
+        type: 'scatter', mode: 'markers+text', xaxis: 'x' + ax, yaxis: 'y' + ax,
+        x: o.pts.map(function (p) { return p.v; }), y: o.pts.map(function (p) { return p.py; }),
+        text: o.pts.map(function (p) { return p.loc; }), textposition: 'middle center', textfont: { size: 8, color: '#ffffff' },
+        customdata: o.pts.map(function (p) { return [p.name, p.note, p.loc]; }),
+        marker: { size: DOT - 2, color: PH.colorFor(i), line: { color: '#ffffff', width: 1 } },
+        hovertemplate: '<b>%{customdata[0]}</b><br>' + o.r.label + ': %{x:.' + dec + 'f} ' + o.r.unit + '%{customdata[1]}<extra></extra>'
+      });
+      shapes.push({ type: 'line', xref: 'x' + ax, yref: 'paper', x0: o.med, x1: o.med, y0: 1 - yBot / H, y1: 1 - yTop / H,
+                    line: { color: '#D55E00', width: 1.5, dash: 'dash' } });
+      annotations.push({ xref: 'paper', yref: 'paper', x: 0, y: 1 - (o.top + HDR) / H, xanchor: 'left', yanchor: 'bottom', showarrow: false, align: 'left',
+        text: '<b>' + o.r.label + '</b> (' + o.r.unit + ') · ' + o.r.when + ' · <span style="color:#D55E00">median of ' + o.pts.length + ' states: ' + PH.fmtNum(o.med, dec) + '</span>' });
+    });
+    layout.shapes = shapes; layout.annotations = annotations;
+    Plotly.react(root, traces, layout, { displayModeBar: false, responsive: true });
+    var nT = traces.length;
+    function paint() {
+      var sel = root._phSel;
+      var idx = []; for (var q = 0; q < nT; q++) idx.push(q);
+      Plotly.restyle(root, {
+        'marker.color': traces.map(function (t, q) {
+          return t.customdata.map(function (c, k) { return sel && c[2] === sel ? '#D55E00' : PH.colorFor(q); });
+        }),
+        'marker.opacity': traces.map(function (t) {
+          return t.customdata.map(function (c) { return !sel || c[2] === sel ? 1 : 0.3; });
+        }),
+        'marker.line.color': traces.map(function (t) {
+          return t.customdata.map(function (c) { return sel && c[2] === sel ? '#00356b' : '#ffffff'; });
+        }),
+        'marker.line.width': traces.map(function (t) {
+          return t.customdata.map(function (c) { return sel && c[2] === sel ? 2.5 : 1; });
+        })
+      }, idx);
+    }
+    // Clicking a state highlights it in every row of this chart.
+    root._phPaint = paint;
+    if (!root._phBound) {
+      root._phBound = true;
+      root.on('plotly_click', function (ev) {
+        var c = ev.points && ev.points[0] && ev.points[0].customdata;
+        if (!c) return;
+        root._phHit = true;   // tells the click handler below that this click landed on a dot
+        root._phSel = (root._phSel === c[2]) ? null : c[2];  // selection is per chart, so other tabs are unaffected
+        paint();
+      });
+      root.addEventListener('click', function (e) {
+        if (root._phHit) { root._phHit = false; return; }  // a dot was clicked: handled above
+        if (root._phSel) { root._phSel = null; paint(); }
+      });
+    }
+    paint();
+  }
+  function schedule() { clearTimeout(timer); timer = setTimeout(draw, 120); }
+  function init() {
+    if (!window.Plotly || !window.PH) { setTimeout(init, 80); return; }
+    draw();
+    if ('ResizeObserver' in window) {
+      new ResizeObserver(function () { if (Math.abs(root.clientWidth - lastW) > 4) schedule(); }).observe(root);
+    } else { window.addEventListener('resize', schedule); }
+  }
+  init();
+};
+</script>
+```
+
+### Hospital bed occupancy and deaths over time
+
+```{r hd-ts}
+#| results: asis
+hosp_ts <- flu_hosp %>% filter(measure %in% bed_ids, !is.na(value))
+hosp_geo <- c("United States",
+              sort(unique(hosp_ts$geography[hosp_ts$geography_level == "HHS region"])),
+              sort(unique(hosp_ts$geography[hosp_ts$geography_level == "State"])),
+              sort(unique(hosp_ts$geography[!hosp_ts$geography_level %in% c("National", "HHS region", "State")])))
+hosp_geo <- setdiff(unique(hosp_geo), non_us_territories)
+death_ts <- flu_rtm %>% filter(measure %in% death_ids, !is.na(value))
+death_geo <- geo_options(death_ts$geography)
+
+hd_ts <- bind_rows(hosp_ts %>% select(geography, date, measure, value),
+                   death_ts %>% select(geography, date, measure, value)) %>%
+  mutate(xx = chr_date(date), series = "Value")
+hd_ids <- c(bed_ids, death_ids)
+hd_label <- setNames(c(unlist(hosp_label[bed_ids]), unlist(rtm_label[death_ids])), hd_ids)
+hd_unit <- setNames(c(unlist(hosp_unit[bed_ids]), unlist(rtm_unit[death_ids])), hd_ids)
+
+emit_chart("hd-ts", "LineChart", list(
+  title = "Flu hospital bed occupancy and death rate over time", height = 460, xTitle = "Date", decimals = 1, views = TRUE,
+  unitFilterKey = "measure",
+  yTitleMap = as.list(setNames(paste0(hd_label, " (", hd_unit, ")"), hd_ids)),
+  yUnitMap = as.list(setNames(ifelse(hd_unit == "%", "%", paste0(" ", hd_unit)), hd_ids)),
+  seriesOrder = I("Value"),
+  filters = list(
+    list(key = "measure", label = "Measure",
+         options = lapply(hd_ids, function(m) list(value = m, label = hd_label[[m]])), default = "nhsn_pct_icu_beds_flu"),
+    list(key = "geography", label = "Location", options = hosp_geo, default = "United States",
+         optionsBy = list(key = "measure", map = c(
+           setNames(lapply(bed_ids, function(m) I(hosp_geo)), bed_ids),
+           setNames(lapply(death_ids, function(m) I(death_geo)), death_ids))))
+  ),
+  lines = build_lines(hd_ts, c("geography", "measure"), "series", "xx", "value", digits = 1)
+), "Weekly NHSN percent of ICU beds and of inpatient beds occupied by patients with flu for the nation, HHS regions and states, plus the quarterly NCHS death rate for influenza and pneumonia combined (nation and states). Choose a measure and a location; locations without data for the measure are not listed. <b>Season overlay</b> draws one line per flu season (starting October) so the current season can be compared with earlier ones. Data: <a href=\"https://github.com/PopHIVE/Ingest/tree/main/data/nhsn_hospital_capacity\">CDC NHSN</a>.")
+```
+
+### Effective reproduction number (Rt) by state
+
+```{r rt-map}
+#| results: asis
+rt_state_all <- flu_rtm %>%
+  filter(geography_fips != "00", measure == "cdc_rt_flu") %>%
+  mutate(loc = fips2abbr[geography_fips], t = chr_date(date))
+rt_map_entry <- function(m, label, unit, dec, sub, scale, rng) {
+  d <- rt_state_all %>% filter(measure == m) %>% mutate(value = value * scale) %>% select(loc, t, value)
+  e <- build_measure_entry(d, id = m, label = label, level = "state", unit = unit, decimals = dec, sub = sub)
+  e$diverging <- list(min = rng[1], max = rng[2])
+  e
+}
+emit_chart("rt-map", "Choropleth", list(
+  measureLabel = "Measure", height = 500, defaultMeasure = "cdc_rt_flu",
+  measures = list(
+    rt_map_entry("cdc_rt_flu", "Rt (above 1 = growing)", "Rt", 2,
+                 "Rt is the average number of people each person with flu infects. Above 1, flu is spreading and cases are growing; below 1, cases are shrinking; at 1, cases are holding steady. Estimated by the CDC Center for Forecasting and Outbreak Analytics.",
+                 1, c(0.6, 1.4))
+  )
+), "Estimated growth of flu infections in each state, from the CDC Center for Forecasting and Outbreak Analytics. <b>Orange</b> states have Rt above 1 (flu growing); <b>blue</b> states have Rt below 1 (shrinking); pale means near 1. Drag the slider to see how each state changed day by day. Grey means no estimate. CDC publishes state estimates only; there is no current national estimate. Data: <a href=\"https://github.com/PopHIVE/Ingest/tree/main/data/cdc_cfa_rt\">CDC CFA Rt</a>.")
+```
+
+## Vaccinations
+
+### Vaccination coverage by state
+
+```{r vax-map}
+#| results: asis
+# One end-of-season value per state x season x age group: the latest date the
+# source reports inside that season.
+vax_overall <- flu_vax %>%
+  filter(stratum_type == "Overall", measure == "coverage", population == "Total",
+         geography_fips != "00", !is.na(value), !is.na(season)) %>%
+  group_by(source, geography_fips, season, age) %>% slice_max(date, n = 1, with_ties = FALSE) %>% ungroup() %>%
+  mutate(loc = fips2abbr[geography_fips], t = season)
+vax_map_sources <- c("CDC FluVaxView", "CDC NIS-Flu", "IIS")
+vax_combos <- vax_overall %>% filter(source %in% vax_map_sources) %>% distinct(source, age) %>%
+  arrange(factor(source, vax_map_sources), match(age, age_sort(age)))
+vax_map_measures <- lapply(seq_len(nrow(vax_combos)), function(i) {
+  s <- vax_combos$source[i]; a <- vax_combos$age[i]
+  d <- vax_overall %>% filter(source == s, age == a) %>% select(loc, t, value)
+  build_measure_entry(d, id = paste(s, a, sep = "|"), label = a, level = "state", unit = "%", decimals = 1,
+                      sub = paste0("Flu vaccination coverage, ", s, ", ", a), tags = list(source = s))
+})
+vax_cty <- flu_vax_sub %>%
+  filter(geography_level == "County", measure == "coverage", !is.na(value)) %>%
+  transmute(loc = geography_fips, t = format(date, "%Y"), value = value)
+vax_map_measures <- c(vax_map_measures, list(
+  build_measure_entry(vax_cty, id = "vax_county", label = "Adult flu vaccination coverage", level = "county",
+                      unit = "%", decimals = 1, sub = "Adults 18 and older, CDC FluVaxView modeled county estimates, by calendar year",
+                      tags = list(source = "CDC FluVaxView"))))
+emit_chart("vax-map", "Choropleth", list(
+  measureLabel = "Age group", height = 500, levelToggle = TRUE,
+  stateOptions = lapply(sort(unique(substr(vax_cty$loc, 1, 2))), function(f) list(value = f, label = unname(fips2name[f]))),
+  filters = list(list(key = "source", label = "Source", options = I(vax_map_sources), default = "CDC FluVaxView")),
+  defaultMeasure = "CDC FluVaxView|>=6 Months", measures = vax_map_measures
+), "Percent vaccinated against flu, by state and flu season (drag the slider). Each value is the last estimate the source reports in that season. Sources use different age bands and survey or administrative methods, so choose a source first. The <b>County</b> toggle shows modeled CDC FluVaxView estimates of adult (18 and older) coverage by calendar year.")
+```
+
+### Vaccination coverage across states, by source and age group, latest available season
+
+```{r vax-swarm}
+#| results: asis
+# Latest season of each source x broad age group (end-of-season value per state).
+vax_swarm_pick <- list(
+  "CDC FluVaxView" = c(">=6 Months", "6 Months - 17 Years", "18-64 Years", ">=65 Years"),
+  "CDC NIS-Flu"    = c("6 months-17 years", "18+ years", "65+ years"),
+  "IIS"            = c("6 months to 17 years", "18+ years", "65+ years"))
+vax_swarm_rows <- list()
+for (s in names(vax_swarm_pick)) for (a in vax_swarm_pick[[s]]) {
+  d <- vax_overall %>% filter(source == s, age == a)
+  if (!nrow(d)) next
+  last <- max(d$season)
+  vax_swarm_rows[[length(vax_swarm_rows) + 1]] <-
+    swarm_row(d %>% filter(season == last), paste0(s, ", ", a), "%", 1, paste("season", last))
+}
+emit_swarm("vax-swarm", vax_swarm_rows,
+  "Each row is one source and age group and each dot is one state, placed along that row&rsquo;s own number line for the latest flu season the source reports (shown beside the name). The dashed line marks the median of the states with data. Sources use different age bands and methods, so compare the spread of states within a row rather than dot positions between rows.",
+  "vax-map")
+```
+
+### Coverage over seasons
+
+```{r vax-ts}
+#| results: asis
+vax_ts <- flu_vax %>%
+  filter(stratum_type == "Overall", measure == "coverage", population == "Total", !is.na(value), !is.na(season),
+         source %in% c("CDC FluVaxView", "CDC NIS-Flu", "IIS")) %>%
+  group_by(source, geography, season, age) %>% slice_max(date, n = 1, with_ties = FALSE) %>% ungroup() %>%
+  mutate(xx = season, series = age)
+
+# IQVIA weekly doses administered (national) live in the same chart as one more
+# "source": its lines carry measure/setting dims, which the matching filters
+# below only show (and apply) while that source is selected.
+dos_src <- "IQVIA doses"
+dos_adm <- flu_doses %>% filter(source == "IQVIA", !is.na(value)) %>%
+  mutate(source = dos_src, xx = chr_date(date), series = age)
+dos_meas <- c(doses_administered = "Weekly doses administered", doses_administered_cumulative = "Cumulative doses administered")
+
+vax_srcs <- c(sort(unique(vax_ts$source)), dos_src)
+vax_src_opts <- lapply(vax_srcs, function(s) list(value = s, label = if (s == dos_src) "IQVIA (doses administered)" else s))
+is_dos <- vax_srcs == dos_src
+vax_geo_all <- geo_options(c(vax_ts$geography, "United States"))
+vax_geo_by_src <- c(
+  lapply(split(vax_ts$geography, vax_ts$source), function(g) I(geo_options(g))),
+  setNames(list(I("United States")), dos_src))
+vax_cmp_df <-bind_rows(vax_ts %>% select(source, age), dos_adm %>% select(source, age))
+
+# Demographic groups: last estimate in each season for every characteristic (race and
+# ethnicity, sex, poverty status, ...). FluVaxView publishes these for all ages combined
+# only; NIS-Flu publishes them within an age group, picked with the extra "Age group" dropdown.
+nis_src <- "CDC NIS-Flu"; fvv_src <- "CDC FluVaxView"
+vax_demo <- flu_vax %>%
+  filter(source %in% c(fvv_src, nis_src), measure == "coverage", stratum_type != "Overall",
+         population == "Total", !is.na(value), !is.na(season),
+         source != fvv_src | age == "Total") %>%
+  group_by(source, geography, season, age, stratum_type, stratum) %>% slice_max(date, n = 1, with_ties = FALSE) %>% ungroup() %>%
+  mutate(xx = season, series = stratum)
+demo_ages <- as.character(age_sort(vax_demo$age[vax_demo$source == nis_src]))
+demo_types <- sort(unique(vax_demo$stratum_type))
+vax_ts <- vax_ts %>% mutate(stratum_type = "Overall", stratum = "")
+dos_adm <- dos_adm %>% mutate(stratum_type = "Overall", stratum = "")
+
+vax_cmp <- by_source_compare(vax_cmp_df, "source", "age", "Age group", age_sort, default_on = list(
+    "CDC FluVaxView" = c("6 Months - 17 Years", "18-64 Years", ">=65 Years", ">=6 Months"),
+    "CDC NIS-Flu" = c("6 months-17 years", "18-49 years", "50-64 years", "65+ years")))
+vax_cmp$hidden <- FALSE   # show the "Compare by" dropdown
+vax_cmp$groups$age$label <- "Age group"
+vax_cmp$groups$age$bySource <- lapply(vax_cmp$groups$age$bySource, function(g) { g$fixed <- list(stratum_type = "Overall"); g })
+for (tp in demo_types) {
+  vax_cmp$groups[[tp]] <- list(label = tp, dim = "stratum", bySource = setNames(lapply(c(fvv_src, nis_src), function(s) {
+    st <- sort(unique(vax_demo$stratum[vax_demo$source == s & vax_demo$stratum_type == tp]))
+    list(fixed = if (s == nis_src) list(stratum_type = tp, age = list(fromFilter = "demo_age")) else list(stratum_type = tp, age = "Total"),
+         seriesOrder = I(st), seriesMeta = empty_obj())
+  }), c(fvv_src, nis_src)))
+}
+
+demo_list <- function(s) paste(tolower(sort(unique(vax_demo$stratum_type[vax_demo$source == s]))), collapse = ", ")
+vax_subtitle <- paste0(
+  "Compare by age group, or by demographic group where a source publishes it. ",
+  "CDC FluVaxView: ", demo_list(fvv_src), " (all ages). ",
+  "CDC NIS-Flu: ", demo_list(nis_src), " (within an age group). ",
+  "IIS and IQVIA: age group only.")
+emit_chart("vax-ts", "LineChart", list(
+  title = "Flu vaccination over time", subtitle = vax_subtitle, height = 480, zeroAsGap = TRUE, xTitle = "Flu season", yTitle = "Percent vaccinated",
+  yUnit = "%", decimals = 1,
+  unitFilterKey = "source",
+  xTitleMap = as.list(setNames(ifelse(is_dos, "Week ending", "Flu season"), vax_srcs)),
+  yTitleMap = as.list(setNames(ifelse(is_dos, "Doses administered", "Percent vaccinated"), vax_srcs)),
+  yUnitMap = as.list(setNames(ifelse(is_dos, "", "%"), vax_srcs)),
+  decimalsMap = as.list(setNames(ifelse(is_dos, 0, 1), vax_srcs)),
+  errorBand = list(label = "Show confidence interval", default = FALSE),
+  filters = list(
+    list(key = "source", label = "Source", options = vax_src_opts, default = "CDC FluVaxView"),
+    # Location only appears for sources that publish state-level estimates
+    list(key = "geography", label = "Location", options = vax_geo_all, default = "United States", hideIfSingle = TRUE,
+         optionsBy = list(key = "source", map = vax_geo_by_src)),
+    list(key = "measure", label = "Measure", showWhen = list(otherFilterEq = list(source = dos_src)),
+         options = lapply(names(dos_meas), function(m) list(value = m, label = dos_meas[[m]])), default = "doses_administered"),
+    list(key = "setting", label = "Setting", showWhen = list(otherFilterEq = list(source = dos_src)),
+         options = I(sort(unique(dos_adm$setting))), default = "Combined"),
+    # Only used by "Compare by" a demographic characteristic for NIS-Flu (not a line dimension)
+    list(key = "demo_age", label = "Age group", options = I(demo_ages), default = demo_ages[1],
+         showWhen = list(cmpNot = "age", otherFilterEq = list(source = nis_src)))
+  ),
+  # FluVaxView and NIS-Flu report many nested age bands; start with a
+  # non-overlapping set and leave the rest to the legend toggles.
+  compareBy = vax_cmp,
+  lines = c(
+    build_lines(vax_ts, c("geography", "source", "age", "stratum_type"), "series", "xx", "value",
+                lower_col = "value_lcl", upper_col = "value_ucl"),
+    build_lines(vax_demo, c("geography", "source", "age", "stratum_type", "stratum"), "series", "xx", "value",
+                lower_col = "value_lcl", upper_col = "value_ucl"),
+    build_lines(dos_adm %>% mutate(geography = "United States"),
+                c("geography", "source", "measure", "setting", "age", "stratum_type"), "series", "xx", "value"))
+), "Flu vaccination over time. For the coverage sources, lines are the last estimate reported in each season; choose a location and source, then use <b>Compare by</b> to compare age groups or a demographic characteristic (race and ethnicity, sex, poverty status and others, where the source publishes them). Click legend entries to hide or show groups (for age groups, a representative non-overlapping set is shown first because the sources publish many nested age bands). CDC FluVaxView demographic groups cover all ages combined; for CDC NIS-Flu, pick an <b>age group</b> to hold fixed, and note that not every characteristic is published for every age group, so some combinations are empty. Confidence intervals are shown where the source publishes them. Choose <b>IQVIA (doses administered)</b> to see national weekly or cumulative flu vaccine doses from pharmacy and physician-office data (Combined = both), by age group; IQVIA is national only. Data: <a href=\"https://github.com/PopHIVE/Ingest/tree/main/data/iqvia_vax_administered\">IQVIA</a>.")
+```
+
+### Change in coverage between seasons
+
+```{r vax-dumbbell}
+#| results: asis
+# End-of-season coverage: the latest estimate each source reports inside the season.
+db_main <- flu_vax %>%
+  filter(stratum_type == "Overall", measure == "coverage", population == "Total", !is.na(value), !is.na(season),
+         source %in% vax_map_sources) %>%
+  group_by(source, geography, season, age) %>% slice_max(date, n = 1, with_ties = FALSE) %>% ungroup() %>%
+  transmute(view = "main", source, loc = geography, age, group = "", season, v = value)
+db_race <- flu_vax %>%
+  filter(source == "CDC FluVaxView", stratum_type == "Race and Ethnicity", measure == "coverage",
+         age == "Total", !is.na(value), !is.na(season)) %>%
+  group_by(geography, season, stratum) %>% slice_max(date, n = 1, with_ties = FALSE) %>% ungroup() %>%
+  transmute(view = "race", source, loc = geography, age, group = stratum, season, v = value)
+db <- bind_rows(db_main, db_race) %>% filter(!loc %in% non_us_territories)
+db_dict <- lapply(db[c("view", "source", "loc", "age", "group", "season")], function(x) sort(unique(x)))
+db_dict$age <- as.character(age_sort(db_dict$age))
+db_cols <- c(lapply(names(db_dict), function(n) I(match(db[[n]], db_dict[[n]]) - 1L)) %>% setNames(names(db_dict)),
+             list(v = I(rnd(db$v, 1))))
+db_dict <- lapply(db_dict, I)
+db_cols$age <- I(match(db$age, db_dict$age) - 1L)
+emit_chart("vax-dumbbell", "Dumbbell", list(
+  title = "Flu vaccination coverage: one season against another",
+  dict = db_dict, cols = db_cols,
+  views = list(
+    list(id = "state", label = "States", rowLabel = "State", rowCol = "loc", splitBy = "age", data = "main"),
+    list(id = "age", label = "Age groups", rowLabel = "Age group", rowCol = "age", splitBy = "loc", data = "main"),
+    list(id = "race", label = "Race and ethnicity", rowLabel = "Race and ethnicity", rowCol = "group", splitBy = "loc", data = "race"))
+), "Each row is a state, an age group or a race and ethnicity group; the open dot is coverage in the earlier season and the filled dot is the later season, so the length of the line is the change. Rows are sorted by the later season. <b>States</b> compares every state for one age group; <b>Age groups</b> within one location. Values are each source's last estimate in the season, so seasons still in progress reflect the data collected so far.")
+```
+
+:::
+
+```{=html}
+<div class="pophive-footer">
+  <strong>PopHIVE</strong> &mdash; Population Health Information & Visualization Explorer<br>
+  A project of the Yale School of Public Health, Data-Intensive Social Science Center.<br>
+  <a href="https://github.com/PopHIVE/Ingest">Data & code on GitHub</a> &middot;
+  <a href="https://pophive.github.io/processing-documentation/">Documentation</a>
+  <div class="disclaimer">Some measures are suppressed or imputed at small sample sizes; see each chart's "About this chart" and "Caveats" notes.</div>
+</div>
+```

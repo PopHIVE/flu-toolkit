@@ -1,0 +1,69 @@
+﻿name: Render flu toolkit
+
+# PopHIVE/Ingest's build.yaml runs at 18:00 UTC on Tuesdays and Fridays and takes
+# roughly 15-60 minutes. This runs two hours after it starts so it picks up the
+# freshly committed data bundle. (GitHub can't trigger one repo's workflow from
+# another repo's, so this is a schedule, not a workflow_run.) Re-run by hand from
+# the Actions tab if Ingest's build was late.
+on:
+  schedule:
+    - cron: '0 20 * * 2,5'
+  workflow_dispatch:
+
+concurrency:
+  group: render
+  cancel-in-progress: false
+
+jobs:
+  render:
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout flu-toolkit
+        uses: actions/checkout@v4
+
+      - name: Checkout Ingest (latest main)
+        uses: actions/checkout@v4
+        with:
+          repository: PopHIVE/Ingest
+          path: Ingest
+          fetch-depth: 1
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev libssl-dev libxml2-dev
+
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          use-public-rspm: true
+
+      - uses: r-lib/actions/setup-pandoc@v2
+
+      - uses: quarto-dev/quarto-actions/setup@v2
+
+      - name: Install R packages
+        run: |
+          install.packages(c("arrow", "dplyr", "tidyr", "jsonlite", "readxl", "tibble", "vroom", "knitr", "rmarkdown"))
+        shell: Rscript {0}
+
+      - name: Render index.html
+        run: quarto render flu_toolkit.qmd -P ingest:Ingest
+        env:
+          PHIVE_INGEST: ${{ github.workspace }}/Ingest
+
+      - name: Commit if changed
+        run: |
+          if git diff --quiet -- index.html; then
+            echo "index.html unchanged"
+            exit 0
+          fi
+          git config user.email "actions@github.com"
+          git config user.name "GitHub Actions"
+          git add index.html
+          git commit -m "Re-render flu toolkit from latest Ingest data"
+          git push
