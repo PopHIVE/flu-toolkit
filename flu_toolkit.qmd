@@ -1418,6 +1418,36 @@ document.addEventListener('click', function (e) {
 </script>
 ```
 
+### Where flu stands now
+
+```{r ov-list}
+#| results: asis
+cat('<div class="ov-list">\n', paste(vapply(cards, `[[`, character(1), "html"), collapse = "\n"), '\n</div>\n')
+cat(source_links_html(c("nssp", "nhsn", "ilinet", "nwss", "respnet", "epic", "kinsa", "rt")))
+```
+
+<p class="source-note">Each row covers the location named in the headline (national unless the page was rendered for a state; sources with no data for that location are omitted). The percent of the past-year peak is colored by level: red at 67% or more, amber from 34% to 66%, blue below 34%. The change vs the prior week is shown in plain text. The headline counts an indicator as rising if the latest two weeks are more than 10% above the two before, falling if more than 10% below, and steady otherwise. The line shows the past 52 weeks up to today; the dashed vertical line marks January 1 and the dot marks the latest data, so a gap to the right edge means that source is lagging. The date at right shows how many days old that latest data is. &ldquo;Past-year peak&rdquo; is the highest weekly value for that indicator over its latest 52 weeks of data, so &ldquo;40% of past-year peak&rdquo; means the latest week is 40% as high as the busiest week of the past year. Sources report on different schedules, so the date is shown on each row.</p>
+
+```{r ov-fresh}
+#| results: asis
+lat <- function(df, src) max(df$date[df$source == src])
+fresh <- tibble::tribble(
+  ~name, ~date, ~lag,
+  "CDC NSSP emergency department visits", lat(flu_overall, "CDC NSSP"), source_caveats$nssp$lag,
+  "CDC NHSN hospital admissions", max(flu_hosp$date[flu_hosp$measure == "nhsn_adm_rate_flu"]), source_caveats$nhsn$lag,
+  "CDC ILINet outpatient visits", lat(flu_overall, "CDC ILINet"), source_caveats$ilinet$lag,
+  "CDC NWSS wastewater", lat(flu_overall, "CDC NWSS"), source_caveats$nwss$lag,
+  "CDC RESP-NET hospitalizations", lat(flu_overall, "CDC RespNET"), source_caveats$respnet$lag,
+  "Epic Cosmos ED visits", lat(flu_overall, "Epic Cosmos, ED"), "Usually 3 to 5 weeks",
+  "Kinsa illness signal", lat(flu_overall, "Kinsa"), source_caveats$kinsa$lag,
+  "CDC Rt, states", rt_date, source_caveats$rt$lag
+)
+cat('<details class="chart-info"><summary>Data recency</summary>\n<table class="ov-table"><tr><th>Source</th><th>Latest data</th><th>Typical lag</th></tr>\n')
+for (i in seq_len(nrow(fresh))) cat(sprintf('<tr><td>%s</td><td>%s</td><td>%s</td></tr>\n',
+  fresh$name[i], ov_date(fresh$date[i]), sub("\\. .*$", "", fresh$lag[i])))
+cat('</table></details>\n')
+```
+
 ### Flu activity over time {#ov-timeseries}
 
 ```{r ov-timeseries}
@@ -1448,36 +1478,6 @@ emit_chart("act-ts", "LineChart", list(
   compareBy = act_cmp,
   lines = build_display_lines(act_ts, c("geography", "source", "age"), "source")
 ), "Weekly flu activity from each surveillance system (each line is one system). Sources use different units, so the default view rescales every series to 0-100 over its own history; switch <b>Units</b> to see native units. Click legend entries to hide or show a line. Kinsa is national only and RESP-NET covers only participating states. Epic Cosmos points flagged as suppressed small cells (<10) are imputed as 5.")
-```
-
-### Where flu stands now
-
-```{r ov-list}
-#| results: asis
-cat('<div class="ov-list">\n', paste(vapply(cards, `[[`, character(1), "html"), collapse = "\n"), '\n</div>\n')
-cat(source_links_html(c("nssp", "nhsn", "ilinet", "nwss", "respnet", "epic", "kinsa", "rt")))
-```
-
-<p class="source-note">Each row covers the location named in the headline (national unless the page was rendered for a state; sources with no data for that location are omitted). The percent of the past-year peak is colored by level: red at 67% or more, amber from 34% to 66%, blue below 34%. The change vs the prior week is shown in plain text. The headline counts an indicator as rising if the latest two weeks are more than 10% above the two before, falling if more than 10% below, and steady otherwise. The line shows the past 52 weeks up to today; the dashed vertical line marks January 1 and the dot marks the latest data, so a gap to the right edge means that source is lagging. The date at right shows how many days old that latest data is. &ldquo;Past-year peak&rdquo; is the highest weekly value for that indicator over its latest 52 weeks of data, so &ldquo;40% of past-year peak&rdquo; means the latest week is 40% as high as the busiest week of the past year. Sources report on different schedules, so the date is shown on each row.</p>
-
-```{r ov-fresh}
-#| results: asis
-lat <- function(df, src) max(df$date[df$source == src])
-fresh <- tibble::tribble(
-  ~name, ~date, ~lag,
-  "CDC NSSP emergency department visits", lat(flu_overall, "CDC NSSP"), source_caveats$nssp$lag,
-  "CDC NHSN hospital admissions", max(flu_hosp$date[flu_hosp$measure == "nhsn_adm_rate_flu"]), source_caveats$nhsn$lag,
-  "CDC ILINet outpatient visits", lat(flu_overall, "CDC ILINet"), source_caveats$ilinet$lag,
-  "CDC NWSS wastewater", lat(flu_overall, "CDC NWSS"), source_caveats$nwss$lag,
-  "CDC RESP-NET hospitalizations", lat(flu_overall, "CDC RespNET"), source_caveats$respnet$lag,
-  "Epic Cosmos ED visits", lat(flu_overall, "Epic Cosmos, ED"), "Usually 3 to 5 weeks",
-  "Kinsa illness signal", lat(flu_overall, "Kinsa"), source_caveats$kinsa$lag,
-  "CDC Rt, states", rt_date, source_caveats$rt$lag
-)
-cat('<details class="chart-info"><summary>Data recency</summary>\n<table class="ov-table"><tr><th>Source</th><th>Latest data</th><th>Typical lag</th></tr>\n')
-for (i in seq_len(nrow(fresh))) cat(sprintf('<tr><td>%s</td><td>%s</td><td>%s</td></tr>\n',
-  fresh$name[i], ov_date(fresh$date[i]), sub("\\. .*$", "", fresh$lag[i])))
-cat('</table></details>\n')
 ```
 
 ## Data sources
